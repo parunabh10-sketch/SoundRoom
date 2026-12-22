@@ -113,6 +113,30 @@ export function createSoundroomServer(options = {}) {
     }
   }
 
+  // ---- SEO: robots.txt & sitemap.xml (auto-uses current origin / PUBLIC_URL) ----
+
+  app.get('/robots.txt', (req, res) => {
+    const baseUrl = getBaseUrl(req);
+    res.type('text/plain; charset=utf-8').send(
+      `User-agent: *\nAllow: /\nDisallow: /api/\nSitemap: ${baseUrl}/sitemap.xml\n`
+    );
+  });
+
+  app.get('/sitemap.xml', (req, res) => {
+    const baseUrl = getBaseUrl(req);
+    const escaped = baseUrl.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    res.type('application/xml; charset=utf-8').send(
+      `<?xml version="1.0" encoding="UTF-8"?>\n` +
+      `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
+      `  <url>\n` +
+      `    <loc>${escaped}/</loc>\n` +
+      `    <changefreq>weekly</changefreq>\n` +
+      `    <priority>1.0</priority>\n` +
+      `  </url>\n` +
+      `</urlset>\n`
+    );
+  });
+
   // ---- REST API ----
 
   app.get('/api/health', (_req, res) => {
