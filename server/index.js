@@ -393,10 +393,15 @@ export function createSoundroomServer(options = {}) {
     fs.createReadStream(meta.filePath).pipe(res);
   });
 
-  // Static client files
+  // Static client files (always revalidate HTML/CSS/JS so deploys take effect immediately)
   app.use(express.static(PUBLIC_DIR, {
     etag: true,
-    maxAge: process.env.NODE_ENV === 'production' ? '1h' : 0,
+    maxAge: 0,
+    setHeaders: (res, filePath) => {
+      if (/\.(html|js|css)$/i.test(filePath)) {
+        res.setHeader('Cache-Control', 'no-cache');
+      }
+    },
   }));
 
   // SPA fallback for GET requests not matching /api/*
