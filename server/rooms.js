@@ -10,8 +10,14 @@ export const SPEAKER_POSITIONS = new Set([
   'bass',
 ]);
 
+export const ORBIT_MODES = new Set(['off', 'slow', 'fast', 'pingpong']);
+export const REVERB_MODES = new Set(['dry', 'room', 'hall', 'arena']);
+export const HOP_INTERVALS_MS = new Set([5000, 7000, 10000]);
+export const HOP_CROSSFADE_MS = 900; // Smooth but fast equal-power fade (~0.9s)
+
 export const LEAD_TIME_FILE_MS = 850;
 export const LEAD_TIME_EMBED_MS = 1200;
+export const MAX_QUEUE_SIZE = 100;
 
 export function isValidRoomCode(code) {
   return typeof code === 'string' && /^\d{6}$/.test(code);
@@ -82,6 +88,22 @@ export class RoomManager {
         duration: 0,
         revision: 0,
       },
+      spatial: {
+        orbitMode: 'off',       // off | slow | fast | pingpong
+        orbitStartedAt: now,
+        reverbMode: 'dry',      // dry | room | hall | arena
+      },
+      hop: {
+        active: false,
+        fromClientId: null,
+        toClientId: null,
+        startedAt: null,
+        crossfadeMs: HOP_CROSSFADE_MS,
+        intervalMs: 7000,
+      },
+      hopTimer: null,
+      queue: [],
+      queueIndex: -1,
       lastBeep: null,
     };
 
@@ -123,6 +145,7 @@ export class RoomManager {
     if (!room) return false;
     this._clearEmptyDelete(room);
     this._clearPendingPlay(room);
+    this._clearHopTimer(room);
 
     // Delete any uploaded files owned by this room
     for (const [fileId, meta] of this.files.entries()) {
@@ -248,6 +271,11 @@ export class RoomManager {
     if (room.clients.size === 0) {
       room.hostClientId = null;
       this._clearPendingPlay(room);
+      this._clearHopTimer(room);
+      room.hop.active = false;
+      room.hop.fromClientId = null;
+      room.hop.toClientId = null;
+      room.hop.startedAt = null;
       this._scheduleEmptyDelete(room);
     } else if (wasHost) {
       // Hand off host to the earliest-joined remaining client
@@ -256,9 +284,16 @@ export class RoomManager {
       newHostId = room.hostClientId;
     }
 
+    // If the active Speaker Hop target left, immediately jump to another connected device
+    let hopRetargeted = false;
+    if (room.hop.active && room.clients.size > 0 && (room.hop.toClientId === clientId || !room.clients.has(room.hop.toClientId))) {
+      this._pickNextHopTarget(room, { fromClientId: null });
+      hopRetargeted = true;
+    }
+
     // If we were waiting for ready and the missing client just left, check if everyone remaining is ready
     const readyNow = this.areAllClientsReady(room);
-    return { removed: true, wasHost, newHostId, readyNow };
+    return { removed: true, wasHost, newHostId, readyNow, hopRetargeted };
   }
 
   canControl(room, clientId) {
@@ -446,6 +481,163 @@ export class RoomManager {
     return room.playback;
   }
 
+  addQueueItems(room, items, addedByName = 'Guest') {
+    const added = [];
+    for (const item of items) {
+      if (room.queue.length >= MAX_QUEUE_SIZE) break;
+      if (!item || !/^[A-Za-z0-9_-]{11}$/.test(item.videoId)) continue;
+      const entry = {
+        queueId: crypto.randomBytes(6).toString('hex'),
+        type: 'youtube',
+        videoId: item.videoId,
+        url: `https://www.youtube.com/watch?v=${item.videoId}`,
+        title: sanitizeDeviceName(item.title, '') || `YouTube (${item.videoId})`,
+        addedBy: sanitizeDeviceName(addedByName, 'Guest'),
+      };
+      // Allow longer song titles (up to 120 chars)
+      if (typeof item.title === 'string' && item.title.trim()) {
+        entry.title = item.title.trim().slice(0, 120);
+      }
+      room.queue.push(entry);
+      added.push(entry);
+    }
+    return added;
+  }
+
+  removeQueueItem(room, queueId) {
+    const idx = room.queue.findIndex((q) => q.queueId === queueId);
+    if (idx < 0) return false;
+    room.queue.splice(idx, 1);
+    if (room.queueIndex === idx) {
+      room.queueIndex = -1;
+    } else if (room.queueIndex > idx) {
+      room.queueIndex -= 1;
+    }
+    return true;
+  }
+
+  moveQueueItem(room, queueId, direction) {
+    const idx = room.queue.findIndex((q) => q.queueId === queueId);
+    if (idx < 0) return false;
+    const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (swapIdx < 0 || swapIdx >= room.queue.length) return false;
+    const tmp = room.queue[idx];
+    room.queue[idx] = room.queue[swapIdx];
+    room.queue[swapIdx] = tmp;
+    if (room.queueIndex === idx) room.queueIndex = swapIdx;
+    else if (room.queueIndex === swapIdx) room.queueIndex = idx;
+    return true;
+  }
+
+  clearQueue(room) {
+    room.queue = [];
+    room.queueIndex = -1;
+  }
+
+  loadQueueItemAt(room, idx, { autoPlay = false, requestedBy = null } = {}) {
+    if (idx < 0 || idx >= room.queue.length) return null;
+    const item = room.queue[idx];
+    room.queueIndex = idx;
+    const source = {
+      type: 'youtube',
+      id: item.videoId,
+      videoId: item.videoId,
+      url: item.url,
+      title: item.title,
+      queueId: item.queueId,
+      duration: 0,
+      setAt: this.nowFn(),
+      setBy: requestedBy,
+    };
+    this.setSource(room, source);
+    if (autoPlay) {
+      // Hold in waiting_for_ready so every device loads & starts the next song in sync!
+      this.requestPlay(room, { position: 0, force: false, requestedBy });
+    }
+    return source;
+  }
+
+  _clearHopTimer(room) {
+    if (room.hopTimer) {
+      clearTimeout(room.hopTimer);
+      room.hopTimer = null;
+    }
+  }
+
+  _pickNextHopTarget(room, { fromClientId = room.hop.toClientId } = {}) {
+    const ids = Array.from(room.clients.keys());
+    if (ids.length === 0) {
+      room.hop.fromClientId = null;
+      room.hop.toClientId = null;
+      room.hop.startedAt = this.nowFn();
+      return null;
+    }
+    const candidates = ids.length > 1 && fromClientId
+      ? ids.filter((id) => id !== fromClientId)
+      : ids;
+    const chosen = candidates[crypto.randomInt(0, candidates.length)];
+    room.hop.fromClientId = fromClientId && room.clients.has(fromClientId) ? fromClientId : null;
+    room.hop.toClientId = chosen;
+    room.hop.startedAt = this.nowFn();
+    return chosen;
+  }
+
+  startHop(room, { intervalMs, onHop } = {}) {
+    const safeInterval = HOP_INTERVALS_MS.has(Number(intervalMs))
+      ? Number(intervalMs)
+      : room.hop.intervalMs || 7000;
+    room.hop.active = true;
+    room.hop.intervalMs = safeInterval;
+    room.hop.crossfadeMs = HOP_CROSSFADE_MS;
+    // Choose a fresh random starting device
+    this._pickNextHopTarget(room, { fromClientId: null });
+    this._scheduleNextHop(room, onHop);
+    return room.hop;
+  }
+
+  _scheduleNextHop(room, onHop) {
+    this._clearHopTimer(room);
+    if (!room.hop.active || !this.rooms.has(room.code)) return;
+    room.hopTimer = setTimeout(() => {
+      if (!room.hop.active || !this.rooms.has(room.code)) return;
+      if (room.clients.size >= 2) {
+        this._pickNextHopTarget(room);
+        onHop?.(room);
+      } else if (room.clients.size === 1) {
+        // Keep solo device active; will pick another as soon as 2nd joins
+        const only = Array.from(room.clients.keys())[0];
+        if (room.hop.toClientId !== only) {
+          room.hop.fromClientId = null;
+          room.hop.toClientId = only;
+          room.hop.startedAt = this.nowFn();
+          onHop?.(room);
+        }
+      }
+      this._scheduleNextHop(room, onHop);
+    }, room.hop.intervalMs);
+    if (typeof room.hopTimer.unref === 'function') {
+      room.hopTimer.unref();
+    }
+  }
+
+  setHopInterval(room, intervalMs, onHop) {
+    const safeInterval = HOP_INTERVALS_MS.has(Number(intervalMs)) ? Number(intervalMs) : 7000;
+    room.hop.intervalMs = safeInterval;
+    if (room.hop.active) {
+      this._scheduleNextHop(room, onHop);
+    }
+    return room.hop;
+  }
+
+  stopHop(room) {
+    this._clearHopTimer(room);
+    room.hop.active = false;
+    room.hop.fromClientId = null;
+    room.hop.toClientId = null;
+    room.hop.startedAt = this.nowFn();
+    return room.hop;
+  }
+
   serializeRoom(room) {
     const now = this.nowFn();
     const clients = Array.from(room.clients.values())
@@ -477,6 +669,10 @@ export class RoomManager {
         ...room.playback,
         currentPosition: this.getCurrentPosition(room, now),
       },
+      spatial: { ...room.spatial },
+      hop: { ...room.hop },
+      queue: room.queue.map((q) => ({ ...q })),
+      queueIndex: room.queueIndex,
     };
   }
 

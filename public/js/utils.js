@@ -131,28 +131,129 @@ export const SPEAKER_POSITION_ORDER = [
   'bass',
 ];
 
-export function isValidYouTubeLink(input) {
-  if (!input || typeof input !== 'string') return false;
+export function parseYouTubeLinkClient(input) {
+  if (!input || typeof input !== 'string') return null;
   const trimmed = input.trim();
-  if (/^[A-Za-z0-9_-]{11}$/.test(trimmed)) return true;
+  if (/^[A-Za-z0-9_-]{11}$/.test(trimmed)) {
+    return { videoId: trimmed, listId: null };
+  }
   try {
     const u = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
     const host = u.hostname.replace(/^www\./, '').replace(/^m\./, '').toLowerCase();
-    return host === 'youtu.be' || host === 'youtube.com' || host === 'music.youtube.com' || host === 'youtube-nocookie.com';
+    let videoId = null;
+    let listId = null;
+    if (host === 'youtu.be') {
+      videoId = u.pathname.split('/').filter(Boolean)[0] || null;
+      listId = u.searchParams.get('list');
+    } else if (host === 'youtube.com' || host === 'music.youtube.com' || host === 'youtube-nocookie.com') {
+      listId = u.searchParams.get('list');
+      if (u.pathname === '/watch') {
+        videoId = u.searchParams.get('v');
+      } else if (u.pathname !== '/playlist') {
+        const parts = u.pathname.split('/').filter(Boolean);
+        if (parts.length >= 2 && ['embed', 'shorts', 'live', 'v'].includes(parts[0])) {
+          videoId = parts[1];
+        }
+      }
+    } else {
+      return null;
+    }
+    const validVideo = videoId && /^[A-Za-z0-9_-]{11}$/.test(videoId) ? videoId : null;
+    const validList = listId && /^[A-Za-z0-9_-]{10,64}$/.test(listId) ? listId : null;
+    if (!validVideo && !validList) return null;
+    return { videoId: validVideo, listId: validList };
   } catch {
-    return false;
+    return null;
   }
 }
 
-export function isValidSpotifyLink(input) {
-  if (!input || typeof input !== 'string') return false;
-  const trimmed = input.trim();
-  if (/^spotify:track:[A-Za-z0-9]{15,30}$/.test(trimmed)) return true;
-  try {
-    const u = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
-    const host = u.hostname.toLowerCase();
-    return (host === 'open.spotify.com' || host === 'play.spotify.com') && /\/track\/[A-Za-z0-9]{15,30}/.test(u.pathname);
-  } catch {
-    return false;
+export function isValidYouTubeLink(input) {
+  return parseYouTubeLinkClient(input) !== null;
+}
+
+/**
+ * Shared normalized 2D coordinates for each speaker zone inside the room (-1..1).
+ * Listener sweet spot sits at (0, 0). Used by BOTH audio spatializer and room diagram.
+ */
+export const ZONE_NORM_COORDS = {
+  'front-left':  { x: -0.78, y: -0.68 },
+  full:          { x: 0.0,   y: -0.82 },
+  'front-right': { x: 0.78,  y: -0.68 },
+  rear:          { x: 0.0,   y: 0.84 },
+  bass:          { x: -0.76, y: 0.62 },
+};
+
+/**
+ * Compute the live position of the virtual orbiting sound orb from the authoritative
+ * server clock so every device and diagram in the room stays locked in phase.
+ * Returns null when orbit is off.
+ */
+export function computeOrbitOrb(spatial, serverNowMs) {
+  const mode = spatial?.orbitMode || 'off';
+  if (mode === 'off') return null;
+
+  const startedAt = Number(spatial?.orbitStartedAt) || serverNowMs;
+  const elapsedSec = Math.max(0, (serverNowMs - startedAt) / 1000);
+
+  if (mode === 'slow') {
+    const angle = (elapsedSec / 14) * Math.PI * 2 - Math.PI / 2;
+    return { x: Math.cos(angle) * 0.82, y: Math.sin(angle) * 0.82, mode };
   }
+  if (mode === 'fast') {
+    const angle = (elapsedSec / 6.5) * Math.PI * 2 - Math.PI / 2;
+    return { x: Math.cos(angle) * 0.85, y: Math.sin(angle) * 0.85, mode };
+  }
+  if (mode === 'pingpong') {
+    const phase = (elapsedSec / 5.5) * Math.PI * 2;
+    return { x: Math.sin(phase) * 0.86, y: -0.52 + Math.cos(phase * 2) * 0.14, mode };
+  }
+  return null;
+}
+
+/**
+ * Compute per-device spatial presence (gain + air-absorption LPF cutoff) based on
+ * the distance from the virtual orb to this device's zone.
+ * Floor is kept comfortable (0.28) so no device or speaker ever goes silent.
+ */
+export function computeDeviceSpatialGain(position, orb) {
+  if (!orb) return { gain: 1.0, lpfHz: 20000, proximity: 1.0 };
+  const zone = ZONE_NORM_COORDS[position] || ZONE_NORM_COORDS.full;
+  const dist = Math.hypot(orb.x - zone.x, orb.y - zone.y); // ~0..2.3
+  const norm = Math.max(0, Math.min(1, 1 - dist / 1.9));
+  const curved = norm * norm;
+  // Bass stays steadier so low end stays solid across the whole room
+  if (position === 'bass') {
+    return {
+      gain: 0.65 + 0.35 * norm,
+      lpfHz: 20000,
+      proximity: norm,
+    };
+  }
+  return {
+    gain: 0.28 + 0.72 * curved,
+    lpfHz: 3400 + 16600 * norm, // Subtle real-room air absorption on farther devices
+    proximity: norm,
+  };
+}
+
+/**
+ * Equal-power crossfade curve for Speaker Hop (constant acoustic energy across room).
+ * Outgoing device fades cos(t * pi/2) from 1 -> 0; incoming fades sin(t * pi/2) from 0 -> 1.
+ */
+export function computeHopGain(hop, myClientId, serverNowMs) {
+  if (!hop || !hop.active || !hop.toClientId) return 1.0;
+
+  const crossfadeMs = Math.max(150, Number(hop.crossfadeMs) || 900);
+  const startedAt = Number(hop.startedAt) || serverNowMs;
+  const t = Math.max(0, Math.min(1, (serverNowMs - startedAt) / crossfadeMs));
+
+  if (myClientId === hop.toClientId) {
+    // Incoming device: smooth fast swell (if no outgoing, start immediately at 1.0)
+    return hop.fromClientId ? Math.sin(t * Math.PI * 0.5) : 1.0;
+  }
+  if (hop.fromClientId && myClientId === hop.fromClientId) {
+    // Outgoing device: smooth fast fade out
+    return Math.cos(t * Math.PI * 0.5);
+  }
+  return 0.0;
 }

@@ -2,9 +2,10 @@ import { test, describe, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import WebSocket from 'ws';
 import { createSoundroomServer } from '../server/index.js';
-import { parseYouTubeUrl, parseSpotifyTrackUrl } from '../server/media.js';
+import { parseYouTubeInput, parseYouTubeUrl } from '../server/media.js';
 import { RoomManager } from '../server/rooms.js';
 import { JoinRateLimiter } from '../server/rateLimit.js';
+import { computeDeviceSpatialGain, computeHopGain, computeOrbitOrb } from '../public/js/utils.js';
 
 function startServer(options = {}) {
   const srv = createSoundroomServer({ cleanUploads: false, ...options });
@@ -59,7 +60,7 @@ function connectWs(wsUrl) {
   });
 }
 
-describe('URL parsers (official YouTube & Spotify only)', () => {
+describe('URL parser & spatial audio math', () => {
   test('parses valid YouTube URLs and rejects invalid ones', () => {
     assert.equal(parseYouTubeUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ')?.videoId, 'dQw4w9WgXcQ');
     assert.equal(parseYouTubeUrl('https://youtu.be/M7lc1UVf-VE?t=42')?.videoId, 'M7lc1UVf-VE');
@@ -67,23 +68,55 @@ describe('URL parsers (official YouTube & Spotify only)', () => {
     assert.equal(parseYouTubeUrl('https://music.youtube.com/watch?v=dQw4w9WgXcQ')?.videoId, 'dQw4w9WgXcQ');
     assert.equal(parseYouTubeUrl('https://example.com/watch?v=dQw4w9WgXcQ'), null);
     assert.equal(parseYouTubeUrl('not-a-url'), null);
+
+    // Playlist URLs
+    const pl = parseYouTubeInput('https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI');
+    assert.equal(pl?.videoId, null);
+    assert.equal(pl?.listId, 'PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI');
+
+    const combo = parseYouTubeInput('https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI');
+    assert.equal(combo?.videoId, 'dQw4w9WgXcQ');
+    assert.equal(combo?.listId, 'PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI');
   });
 
-  test('parses valid Spotify track URLs and URIs', () => {
-    assert.equal(
-      parseSpotifyTrackUrl('https://open.spotify.com/track/3n3Ppam7vgaVa1iaRUc9Lp?si=abc')?.uri,
-      'spotify:track:3n3Ppam7vgaVa1iaRUc9Lp'
-    );
-    assert.equal(
-      parseSpotifyTrackUrl('https://open.spotify.com/intl-fr/track/4cOdK2wGLETKBW3PvgPWqT')?.trackId,
-      '4cOdK2wGLETKBW3PvgPWqT'
-    );
-    assert.equal(
-      parseSpotifyTrackUrl('spotify:track:3n3Ppam7vgaVa1iaRUc9Lp')?.trackId,
-      '3n3Ppam7vgaVa1iaRUc9Lp'
-    );
-    assert.equal(parseSpotifyTrackUrl('https://open.spotify.com/album/3n3Ppam7vgaVa1iaRUc9Lp'), null);
-    assert.equal(parseSpotifyTrackUrl('https://example.com/track/3n3Ppam7vgaVa1iaRUc9Lp'), null);
+  test('computes spatial orbit orb and keeps comfortable floor so no speaker goes silent', () => {
+    assert.equal(computeOrbitOrb({ orbitMode: 'off' }, 1000), null);
+    const orb = computeOrbitOrb({ orbitMode: 'slow', orbitStartedAt: 0 }, 3500);
+    assert.ok(orb && Number.isFinite(orb.x) && Number.isFinite(orb.y));
+
+    // Even when orb is far away, gain never drops below floor (0.28)
+    const far = computeDeviceSpatialGain('rear', { x: 0, y: -1 });
+    assert.ok(far.gain >= 0.28 && far.gain <= 1.0);
+    assert.ok(far.lpfHz >= 3400 && far.lpfHz <= 20000);
+
+    // Bass stays steadier (>= 0.65)
+    const bassFar = computeDeviceSpatialGain('bass', { x: 1, y: -1 });
+    assert.ok(bassFar.gain >= 0.65 && bassFar.gain <= 1.0);
+  });
+
+  test('computes equal-power Speaker Hop crossfade curve', () => {
+    assert.equal(computeHopGain({ active: false }, 'a', 1000), 1.0);
+
+    const hop = {
+      active: true,
+      fromClientId: 'dev_a',
+      toClientId: 'dev_b',
+      startedAt: 1000,
+      crossfadeMs: 1000,
+    };
+    // Start of crossfade: A=1, B=0, C=0
+    assert.ok(Math.abs(computeHopGain(hop, 'dev_a', 1000) - 1.0) < 1e-6);
+    assert.ok(Math.abs(computeHopGain(hop, 'dev_b', 1000) - 0.0) < 1e-6);
+    assert.equal(computeHopGain(hop, 'dev_c', 1000), 0.0);
+
+    // Midpoint: equal-power energy (A^2 + B^2 = 1)
+    const midA = computeHopGain(hop, 'dev_a', 1500);
+    const midB = computeHopGain(hop, 'dev_b', 1500);
+    assert.ok(Math.abs(midA * midA + midB * midB - 1.0) < 1e-6);
+
+    // End of crossfade: A=0, B=1
+    assert.ok(Math.abs(computeHopGain(hop, 'dev_a', 2000) - 0.0) < 1e-6);
+    assert.ok(Math.abs(computeHopGain(hop, 'dev_b', 2000) - 1.0) < 1e-6);
   });
 });
 
@@ -223,7 +256,29 @@ describe('HTTP + WebSocket integration', () => {
     const errMsg = await guestWs.waitFor((m) => m.type === 'error');
     assert.match(errMsg.message, /host/i);
 
-    // Host sets YouTube source & enables guest control
+    // Host sets spatial audio orbit & reverb -> broadcast to all devices
+    hostWs.sendJson({
+      type: 'set_spatial',
+      orbitMode: 'slow',
+      reverbMode: 'hall',
+    });
+    const spatialState = await guestWs.waitFor((m) => m.type === 'room_state' && m.event === 'spatial_changed');
+    assert.equal(spatialState.room.spatial.orbitMode, 'slow');
+    assert.equal(spatialState.room.spatial.reverbMode, 'hall');
+
+    // Host enables Speaker Hop -> picks a valid connected device & stops orbit
+    hostWs.sendJson({ type: 'set_hop', active: true, intervalMs: 5000 });
+    const hopOn = await guestWs.waitFor((m) => m.type === 'room_state' && m.event === 'hop_changed' && m.room.hop.active);
+    assert.equal(hopOn.room.hop.intervalMs, 5000);
+    assert.equal(hopOn.room.spatial.orbitMode, 'off');
+    assert.ok(['host_client_1', 'guest_client_2'].includes(hopOn.room.hop.toClientId));
+
+    // Host disables Speaker Hop -> cleanly resets
+    hostWs.sendJson({ type: 'set_hop', active: false });
+    const hopOff = await guestWs.waitFor((m) => m.type === 'room_state' && m.event === 'hop_changed' && !m.room.hop.active);
+    assert.equal(hopOff.room.hop.toClientId, null);
+
+    // Host sets YouTube source (also added to shared queue at index 0)
     hostWs.sendJson({
       type: 'set_source',
       sourceType: 'youtube',
@@ -231,6 +286,37 @@ describe('HTTP + WebSocket integration', () => {
     });
     const ytState = await guestWs.waitFor((m) => m.type === 'room_state' && m.event === 'source_changed');
     assert.equal(ytState.room.playback.source.videoId, 'M7lc1UVf-VE');
+    assert.equal(ytState.room.queue.length, 1);
+    assert.equal(ytState.room.queueIndex, 0);
+
+    // Host imports a playlist batch of 2 videos into the queue
+    hostWs.sendJson({
+      type: 'queue_add_batch',
+      videoIds: ['dQw4w9WgXcQ', '9bZkp7q19f0'],
+      playNow: false,
+    });
+    const batchState = await guestWs.waitFor((m) => m.type === 'room_state' && m.room.queue.length === 3);
+    assert.equal(batchState.room.queue[1].videoId, 'dQw4w9WgXcQ');
+    assert.equal(batchState.room.queue[2].videoId, '9bZkp7q19f0');
+
+    // Reorder item 2 up to index 1
+    hostWs.sendJson({
+      type: 'queue_move',
+      queueId: batchState.room.queue[2].queueId,
+      direction: 'up',
+    });
+    const movedState = await guestWs.waitFor((m) => m.type === 'room_state' && m.room.queue[1]?.videoId === '9bZkp7q19f0');
+    assert.equal(movedState.room.queueIndex, 0);
+
+    // Host reports current video ended -> server auto-advances to index 1
+    hostWs.sendJson({
+      type: 'track_ended',
+      sourceRevision: movedState.room.playback.revision,
+    });
+    const advancedState = await guestWs.waitFor(
+      (m) => m.type === 'room_state' && m.event === 'source_changed' && m.room.queueIndex === 1
+    );
+    assert.equal(advancedState.room.playback.source.videoId, '9bZkp7q19f0');
 
     // Host leaves -> role hands off to guest
     hostWs.close();

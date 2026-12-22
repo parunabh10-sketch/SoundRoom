@@ -49,13 +49,31 @@ export class RoomDiagram {
     }, durationMs);
   }
 
-  render({ clients = [], myClientId = null, myPosition = 'full', isPlaying = false, sourceType = null }) {
+  /**
+   * Smoothly move the glowing virtual spatial sound orb without re-rendering the whole SVG.
+   * orb: { x, y } in normalized room coords (-1..1), or null to hide.
+   */
+  updateOrb(orb) {
+    const group = this.container.querySelector('#spatial-orb');
+    if (!group) return;
+    if (!orb) {
+      group.setAttribute('opacity', '0');
+      return;
+    }
+    const px = 250 + orb.x * 168;
+    const py = 186 + orb.y * 124;
+    group.setAttribute('transform', `translate(${px.toFixed(1)}, ${py.toFixed(1)})`);
+    group.setAttribute('opacity', '1');
+  }
+
+  render({ clients = [], myClientId = null, myPosition = 'full', isPlaying = false, sourceType = null, hop = null }) {
     // Allow placing devices in surround zones before a file is uploaded;
-    // only lock to 'full' when YouTube or Spotify is active.
-    const canRoute = sourceType !== 'youtube' && sourceType !== 'spotify';
+    // only lock to 'full' when YouTube is active.
+    const canRoute = sourceType !== 'youtube';
+    const hopActiveId = hop?.active && canRoute ? hop.toClientId : null;
 
     // Group clients by their effective visual zone
-    // For YouTube/Spotify, show everyone in 'full' (since embeds always play full mix)
+    // For YouTube, show everyone in 'full' (since embeds always play full mix)
     const buckets = {
       'front-left': [],
       full: [],
@@ -93,6 +111,7 @@ export class RoomDiagram {
     const zoneNodes = Object.entries(ZONE_COORDS).map(([zone, cfg]) => {
       const list = buckets[zone];
       const hasMe = list.some((c) => c.clientId === myClientId);
+      const hasHop = Boolean(hopActiveId && list.some((c) => c.clientId === hopActiveId));
       const isSelected = activeMyZone === zone;
       const isDimmed = !canRoute && zone !== 'full';
       const count = list.length;
@@ -102,6 +121,7 @@ export class RoomDiagram {
         `zone-${zone}`,
         count > 0 ? 'has-devices' : '',
         isSelected ? 'is-mine' : '',
+        hasHop ? 'is-hop-active' : '',
         isDimmed ? 'is-dimmed' : '',
       ].filter(Boolean).join(' ');
 
@@ -133,8 +153,9 @@ export class RoomDiagram {
             ? 'var(--teal)'
             : 'var(--amber)';
         const isMe = c.clientId === myClientId;
+        const isHopTarget = Boolean(hopActiveId && c.clientId === hopActiveId);
         return `
-          <g class="device-chip ${isMe ? 'is-self' : ''}" transform="translate(${tx.toFixed(1)}, ${ty.toFixed(1)})">
+          <g class="device-chip ${isMe ? 'is-self' : ''} ${isHopTarget ? 'is-hopping' : ''}" transform="translate(${tx.toFixed(1)}, ${ty.toFixed(1)})">
             <rect x="${(-hw).toFixed(1)}" y="-11" width="${m.w.toFixed(1)}" height="22" rx="11" />
             <circle cx="${(-hw + 12).toFixed(1)}" cy="0" r="3.6" style="fill:${dotColor}" />
             <text x="${(-hw + 21).toFixed(1)}" y="3.5" text-anchor="start">${escapeHtml(m.label)}</text>
@@ -150,7 +171,7 @@ export class RoomDiagram {
       const titleText = canRoute
         ? `${meta.label} — ${meta.detail}`
         : zone === 'full'
-          ? 'Full mix (YouTube & Spotify play full mix on every device)'
+          ? 'Full mix (YouTube plays full mix on every device)'
           : `${meta.label} (available for uploaded audio files)`;
 
       // Draw acoustic line toward listener when active
@@ -218,6 +239,13 @@ export class RoomDiagram {
 
         <!-- Speaker zone nodes & connected devices -->
         <g class="zones-layer">${zoneNodes}</g>
+
+        <!-- Moving virtual sound orb for Spatial Orbit (8D multi-device sweep) -->
+        <g id="spatial-orb" class="spatial-orb" opacity="0" pointer-events="none">
+          <circle class="orb-halo" r="18" />
+          <circle class="orb-ring" r="11" />
+          <circle class="orb-core" r="5" />
+        </g>
       </svg>
     `;
   }

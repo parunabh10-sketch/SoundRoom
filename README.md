@@ -15,9 +15,12 @@ Turn several phones and laptops into one synchronized surround speaker system �
   - Per-IP sliding-window rate limiting with escalating lockouts on both HTTP and WebSocket join paths.
 
 - **Audio Sources**
-  1. **Uploaded audio files (50 MB max)** — decoded and played via the Web Audio API with full real-time speaker routing and filtering.
+  1. **Uploaded audio files (50 MB max)** — decoded and played via the Web Audio API with full real-time speaker routing, spatial orbit, and room reverb.
   2. **YouTube links** — played via the official YouTube IFrame Player API (`https://www.youtube.com/iframe_api`). Nothing is downloaded or extracted.
-  3. **Spotify track links** — played via the official Spotify iFrame API (`https://open.spotify.com/embed/iframe-api/v1`). Nothing is downloaded or extracted. (Per Spotify's docs, listeners not signed into Spotify in that browser hear a 30-second preview, and programmatic `seek()` on music tracks is restricted by Spotify's embed.)
+
+- **Spatial Audio (uploaded files only, all speakers stay active)**
+  - **Synced 8D Room Orbit**: `Off`, `Slow 8D`, `Fast 8D`, or `Ping-Pong`. A virtual sound orb moves on the exact server clock across every connected device (shown live in the top-down Room layout SVG). Each device smoothly swells/softens with subtle air-absorption filtering as the orb passes its zone, with a safe volume floor so no speaker ever goes silent.
+  - **Procedural Room Acoustics (stereo `ConvolverNode` reverb)**: `Dry`, `Living room`, `Hall`, or `Arena` — synthesized in-browser with zero external impulse files.
 
 - **Synchronization**
   - Repeated NTP-style WebSocket ping/pong clock offset estimation, keeping the lowest-latency samples from a rolling window.
@@ -34,7 +37,7 @@ Turn several phones and laptops into one synchronized surround speaker system �
   - **Front right**: Right channel routed equally to **both** L and R speakers (dual-mono).
   - **Rear**: Real surround signal (`L − R`), high-pass (`180 Hz`) + low-pass (`7 kHz`) + `18 ms` Haas delay, routed equally to **both** speakers. Automatically blends filtered delayed mono if the track is mono so it is never silent.
   - **Bass**: Mono sum `(L + R) × 0.5` through a cascaded 24 dB/oct low-pass filter at `120 Hz`, routed equally to **both** speakers.
-  - The UI clearly explains that YouTube and Spotify always play the full mix.
+  - The UI clearly explains that YouTube always plays the full mix.
 
 - **Phone Behavior & Design**
   - Unlocks Web Audio on the first user tap, shows a **Tap to enable sound** banner when autoplay is blocked, requests a **Screen Wake Lock** (with auto-reacquire), and recovers WebSocket/clock/audio after the tab is backgrounded.
@@ -140,9 +143,8 @@ Because this build was created and verified in a single desktop development envi
 2. **iOS Safari & Android Chrome autoplay / backgrounding quirks**: Real lock-screen suspensions, incoming phone calls (`interrupted` `AudioContext` state), and power-saving tab throttling need hands-on testing on physical iOS and Android devices.
 3. **Screen Wake Lock behavior on physical phones**: Wake lock requires HTTPS in production and can be silently revoked by OS battery-saver modes.
 4. **Bluetooth speaker latency compensation**: The `-500 ms` to `+500 ms` slider and room-wide sync beep test are implemented, but exact offset calibration with real Bluetooth codecs (SBC/AAC/aptX) requires listening on physical hardware.
-5. **YouTube IFrame & Spotify Embed cross-device drift on live external streams**:
+5. **YouTube IFrame cross-device drift on live external streams**:
    - YouTube's embed API can buffer unevenly on mobile networks and only supports discrete `playbackRate` steps on some videos (no continuous micro-nudge like Web Audio).
-   - Spotify's embed API restricts unauthenticated listeners to **30-second previews** and limits programmatic seeking on music tracks; live multi-device sync with Spotify is therefore best-effort compared to uploaded files.
 6. **Hardware channel mixing**: Dual-mono routing (`L→L&R`, `R→L&R`) is implemented in the Web Audio graph, and was not acoustically measured on physical multi-driver phone speakers or laptops.
 
 ## License

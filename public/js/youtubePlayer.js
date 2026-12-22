@@ -55,13 +55,14 @@ const YT_ERROR_MESSAGES = {
 };
 
 export class YouTubeSyncPlayer {
-  constructor(mountEl, { onReady, onError, onAutoplayBlocked, onMeta, onStateChange } = {}) {
+  constructor(mountEl, { onReady, onError, onAutoplayBlocked, onMeta, onStateChange, onEnded } = {}) {
     this.mountEl = mountEl;
     this.onReady = onReady || (() => {});
     this.onError = onError || (() => {});
     this.onAutoplayBlocked = onAutoplayBlocked || (() => {});
     this.onMeta = onMeta || (() => {});
     this.onStateChange = onStateChange || (() => {});
+    this.onEnded = onEnded || (() => {});
 
     this.player = null;
     this.playerReady = false;
@@ -179,6 +180,11 @@ export class YouTubeSyncPlayer {
 
     if (state === 5) {
       this._emitReadyOnce();
+    }
+
+    if (state === 0 && this.desiredPlaying) {
+      this.desiredPlaying = false;
+      this.onEnded({ revision: this.currentRevision });
     }
   }
 
@@ -381,4 +387,86 @@ export class YouTubeSyncPlayer {
     }
     this.mountEl.innerHTML = '';
   }
+}
+
+/**
+ * Use the official YouTube IFrame Player API to expand a public playlist URL/ID
+ * into an ordered array of video IDs. Never scrapes HTML or downloads media.
+ */
+export async function fetchYouTubePlaylistIds(listId) {
+  const YT = await loadYouTubeApi();
+  return new Promise((resolve, reject) => {
+    const hostDiv = document.createElement('div');
+    hostDiv.style.position = 'fixed';
+    hostDiv.style.width = '1px';
+    hostDiv.style.height = '1px';
+    hostDiv.style.opacity = '0';
+    hostDiv.style.pointerEvents = 'none';
+    hostDiv.style.left = '-9999px';
+    const child = document.createElement('div');
+    hostDiv.appendChild(child);
+    document.body.appendChild(hostDiv);
+
+    let settled = false;
+    let tempPlayer = null;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (tempPlayer) {
+        try { tempPlayer.destroy(); } catch {}
+        tempPlayer = null;
+      }
+      hostDiv.remove();
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('Could not read playlist (it may be private, unavailable, or embed-blocked).'));
+    }, 10_000);
+
+    const tryRead = () => {
+      if (settled || !tempPlayer) return;
+      try {
+        const list = tempPlayer.getPlaylist?.();
+        if (Array.isArray(list) && list.length > 0) {
+          settled = true;
+          cleanup();
+          resolve(list);
+        }
+      } catch {
+        // Wait for cued state or timeout
+      }
+    };
+
+    tempPlayer = new YT.Player(child, {
+      width: '1',
+      height: '1',
+      playerVars: {
+        listType: 'playlist',
+        list: listId,
+        enablejsapi: 1,
+        origin: window.location.origin,
+      },
+      events: {
+        onReady: () => {
+          try {
+            tempPlayer.cuePlaylist({ listType: 'playlist', list: listId, index: 0, startSeconds: 0 });
+          } catch {}
+          setTimeout(tryRead, 400);
+        },
+        onStateChange: (e) => {
+          if (e.data === 5 || e.data === 1 || e.data === 2) {
+            setTimeout(tryRead, 150);
+          }
+        },
+        onError: (e) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error(`Playlist cannot be loaded (YouTube error ${e.data}). Make sure it is public or unlisted.`));
+        },
+      },
+    });
+  });
 }

@@ -13,13 +13,17 @@ import {
   MAX_UPLOAD_BYTES,
   cleanUploadDir,
   createUploadMiddleware,
+  fetchYouTubeOEmbedTitle,
   inferAudioMime,
-  parseSpotifyTrackUrl,
+  parseYouTubeInput,
   parseYouTubeUrl,
   removeFileSafe,
   sanitizeTitle,
 } from './media.js';
 import {
+  HOP_INTERVALS_MS,
+  ORBIT_MODES,
+  REVERB_MODES,
   RoomManager,
   SPEAKER_POSITIONS,
   clampDelayMs,
@@ -49,13 +53,13 @@ export function createSoundroomServer(options = {}) {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '64kb' }));
 
-  // Helpful security headers while allowing official YouTube & Spotify embeds
+  // Helpful security headers while allowing official YouTube embeds
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader(
       'Permissions-Policy',
-      'autoplay=(self "https://www.youtube.com" "https://open.spotify.com"), encrypted-media=(self "https://www.youtube.com" "https://open.spotify.com"), wake-lock=(self)'
+      'autoplay=(self "https://www.youtube.com"), encrypted-media=(self "https://www.youtube.com"), wake-lock=(self)'
     );
     next();
   });
@@ -110,6 +114,42 @@ export function createSoundroomServer(options = {}) {
       if (ws.readyState === 1) {
         ws.send(raw);
       }
+    }
+  }
+
+  // Best-effort background title resolution via official YouTube oEmbed API.
+  // Updates queue entries (and active source if matching) without blocking playback.
+  async function enrichQueueTitles(roomCode, entries) {
+    const list = entries.filter((e) => e.title.startsWith('YouTube (')).slice(0, 40);
+    if (list.length === 0) return;
+
+    const concurrency = 3;
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(concurrency, list.length) }, async () => {
+      while (cursor < list.length) {
+        const entry = list[cursor++];
+        const title = await fetchYouTubeOEmbedTitle(entry.videoId);
+        if (!title) continue;
+        const room = rooms.getRoom(roomCode);
+        if (!room) return;
+        const live = room.queue.find((q) => q.queueId === entry.queueId);
+        if (live && live.title.startsWith('YouTube (')) {
+          live.title = title;
+        }
+        if (
+          room.playback.source?.type === 'youtube' &&
+          room.playback.source.videoId === entry.videoId &&
+          room.playback.source.title.startsWith('YouTube (')
+        ) {
+          room.playback.source.title = title;
+        }
+      }
+    });
+
+    await Promise.all(workers);
+    const room = rooms.getRoom(roomCode);
+    if (room && room.clients.size > 0) {
+      broadcastRoomState(room, { event: 'queue_updated' });
     }
   }
 
@@ -305,6 +345,7 @@ export function createSoundroomServer(options = {}) {
         uploadedBy: clientId,
       };
 
+      rooms.queueIndex = -1;
       rooms.setSource(currentRoom, source);
       broadcastRoomState(currentRoom, {
         event: 'source_changed',
@@ -433,6 +474,9 @@ export function createSoundroomServer(options = {}) {
             });
             return;
           }
+        }
+        if (result.hopRetargeted && !extra.event) {
+          extra.event = 'hop_changed';
         }
         broadcastRoomState(room, extra);
       }
@@ -631,43 +675,37 @@ export function createSoundroomServer(options = {}) {
             if (!parsed) {
               return sendJson(ws, { type: 'error', message: 'Please paste a valid YouTube video link.' });
             }
-            const source = {
-              type: 'youtube',
-              id: parsed.videoId,
-              videoId: parsed.videoId,
-              url: parsed.canonicalUrl,
-              title: sanitizeTitle(msg.title || `YouTube (${parsed.videoId})`, 'YouTube video'),
-              duration: 0,
-              setAt: Date.now(),
-              setBy: client.clientId,
-            };
-            rooms.setSource(room, source);
-            broadcastRoomState(room, { event: 'source_changed', source });
-            return;
-          }
-
-          if (msg.sourceType === 'spotify') {
-            const parsed = parseSpotifyTrackUrl(msg.url);
-            if (!parsed) {
-              return sendJson(ws, { type: 'error', message: 'Please paste a valid Spotify track link (open.spotify.com/track/…).' });
+            const added = rooms.addQueueItems(
+              room,
+              [{ videoId: parsed.videoId, title: msg.title }],
+              client.name
+            );
+            const targetIdx = added.length > 0 ? room.queue.length - 1 : -1;
+            const source = targetIdx >= 0
+              ? rooms.loadQueueItemAt(room, targetIdx, { autoPlay: false, requestedBy: client.clientId })
+              : {
+                  type: 'youtube',
+                  id: parsed.videoId,
+                  videoId: parsed.videoId,
+                  url: parsed.canonicalUrl,
+                  title: sanitizeTitle(msg.title || `YouTube (${parsed.videoId})`, 'YouTube video'),
+                  duration: 0,
+                  setAt: Date.now(),
+                  setBy: client.clientId,
+                };
+            if (targetIdx < 0) {
+              room.queueIndex = -1;
+              rooms.setSource(room, source);
             }
-            const source = {
-              type: 'spotify',
-              id: parsed.trackId,
-              trackId: parsed.trackId,
-              uri: parsed.uri,
-              url: parsed.canonicalUrl,
-              title: sanitizeTitle(msg.title || `Spotify track (${parsed.trackId.slice(0, 6)})`, 'Spotify track'),
-              duration: 0,
-              setAt: Date.now(),
-              setBy: client.clientId,
-            };
-            rooms.setSource(room, source);
             broadcastRoomState(room, { event: 'source_changed', source });
+            if (added.length > 0) {
+              enrichQueueTitles(room.code, added);
+            }
             return;
           }
 
           if (msg.sourceType === 'none') {
+            room.queueIndex = -1;
             rooms.setSource(room, null);
             broadcastRoomState(room, { event: 'source_changed', source: null });
             return;
@@ -676,17 +714,233 @@ export function createSoundroomServer(options = {}) {
           return sendJson(ws, { type: 'error', message: 'Unsupported audio source type.' });
         }
 
+        case 'queue_add': {
+          if (!rooms.canControl(room, client.clientId)) {
+            return sendJson(ws, { type: 'error', message: 'Only the host can add songs to the queue.' });
+          }
+          const parsed = parseYouTubeInput(msg.url);
+          if (!parsed || !parsed.videoId) {
+            return sendJson(ws, { type: 'error', message: 'Please paste a valid YouTube video link.' });
+          }
+          const added = rooms.addQueueItems(
+            room,
+            [{ videoId: parsed.videoId, title: msg.title }],
+            client.name
+          );
+          if (added.length === 0) {
+            return sendJson(ws, { type: 'error', message: 'Queue is full (100 songs max).' });
+          }
+          const shouldStart = Boolean(msg.playNow) || !room.playback.source;
+          if (shouldStart) {
+            const idx = room.queue.length - 1;
+            const source = rooms.loadQueueItemAt(room, idx, {
+              autoPlay: Boolean(msg.autoPlay),
+              requestedBy: client.clientId,
+            });
+            broadcastRoomState(room, { event: 'source_changed', source });
+          } else {
+            broadcastRoomState(room, { event: 'queue_updated' });
+          }
+          enrichQueueTitles(room.code, added);
+          break;
+        }
+
+        case 'queue_add_batch': {
+          if (!rooms.canControl(room, client.clientId)) {
+            return sendJson(ws, { type: 'error', message: 'Only the host can import playlists.' });
+          }
+          const rawIds = Array.isArray(msg.videoIds) ? msg.videoIds : [];
+          const items = [];
+          for (const raw of rawIds) {
+            const id = typeof raw === 'string' ? raw.trim() : '';
+            if (/^[A-Za-z0-9_-]{11}$/.test(id)) {
+              items.push({ videoId: id });
+            }
+          }
+          if (items.length === 0) {
+            return sendJson(ws, { type: 'error', message: 'No playable videos found in that playlist.' });
+          }
+          const startIdx = room.queue.length;
+          const added = rooms.addQueueItems(room, items, client.name);
+          if (added.length === 0) {
+            return sendJson(ws, { type: 'error', message: 'Queue is full (100 songs max).' });
+          }
+          const shouldStart = Boolean(msg.playNow) || !room.playback.source;
+          if (shouldStart) {
+            const source = rooms.loadQueueItemAt(room, startIdx, {
+              autoPlay: false,
+              requestedBy: client.clientId,
+            });
+            broadcastRoomState(room, {
+              event: 'source_changed',
+              source,
+              importedCount: added.length,
+            });
+          } else {
+            broadcastRoomState(room, {
+              event: 'queue_updated',
+              importedCount: added.length,
+            });
+          }
+          enrichQueueTitles(room.code, added);
+          break;
+        }
+
+        case 'queue_play': {
+          if (!rooms.canControl(room, client.clientId)) {
+            return sendJson(ws, { type: 'error', message: 'Playback controls are locked to the host.' });
+          }
+          const idx = typeof msg.queueId === 'string'
+            ? room.queue.findIndex((q) => q.queueId === msg.queueId)
+            : Number(msg.index);
+          if (!Number.isInteger(idx) || idx < 0 || idx >= room.queue.length) return;
+          const source = rooms.loadQueueItemAt(room, idx, {
+            autoPlay: true,
+            requestedBy: client.clientId,
+          });
+          broadcastRoomState(room, { event: 'source_changed', source });
+          break;
+        }
+
+        case 'queue_next': {
+          if (!rooms.canControl(room, client.clientId)) {
+            return sendJson(ws, { type: 'error', message: 'Playback controls are locked to the host.' });
+          }
+          if (room.queue.length === 0) return;
+          const nextIdx = room.queueIndex >= 0 ? room.queueIndex + 1 : 0;
+          if (nextIdx >= room.queue.length) {
+            return sendJson(ws, { type: 'error', message: 'Already at the end of the queue.' });
+          }
+          const source = rooms.loadQueueItemAt(room, nextIdx, {
+            autoPlay: Boolean(msg.autoPlay ?? room.playback.isPlaying),
+            requestedBy: client.clientId,
+          });
+          broadcastRoomState(room, { event: 'source_changed', source });
+          break;
+        }
+
+        case 'queue_prev': {
+          if (!rooms.canControl(room, client.clientId)) {
+            return sendJson(ws, { type: 'error', message: 'Playback controls are locked to the host.' });
+          }
+          if (room.queue.length === 0) return;
+          const prevIdx = room.queueIndex > 0 ? room.queueIndex - 1 : 0;
+          const source = rooms.loadQueueItemAt(room, prevIdx, {
+            autoPlay: Boolean(msg.autoPlay ?? room.playback.isPlaying),
+            requestedBy: client.clientId,
+          });
+          broadcastRoomState(room, { event: 'source_changed', source });
+          break;
+        }
+
+        case 'queue_remove': {
+          if (!rooms.canControl(room, client.clientId)) {
+            return sendJson(ws, { type: 'error', message: 'Only the host can edit the queue.' });
+          }
+          if (rooms.removeQueueItem(room, msg.queueId)) {
+            broadcastRoomState(room, { event: 'queue_updated' });
+          }
+          break;
+        }
+
+        case 'queue_move': {
+          if (!rooms.canControl(room, client.clientId)) {
+            return sendJson(ws, { type: 'error', message: 'Only the host can reorder the queue.' });
+          }
+          const dir = msg.direction === 'up' ? 'up' : 'down';
+          if (rooms.moveQueueItem(room, msg.queueId, dir)) {
+            broadcastRoomState(room, { event: 'queue_updated' });
+          }
+          break;
+        }
+
+        case 'queue_clear': {
+          if (!rooms.canControl(room, client.clientId)) {
+            return sendJson(ws, { type: 'error', message: 'Only the host can clear the queue.' });
+          }
+          rooms.clearQueue(room);
+          broadcastRoomState(room, { event: 'queue_updated' });
+          break;
+        }
+
+        case 'track_ended': {
+          // Host reports current YouTube video finished -> auto-advance queue in sync!
+          if (!rooms.isHost(room, client.clientId)) return;
+          if (!room.playback.source || msg.sourceRevision !== room.playback.revision) return;
+          if (room.queueIndex >= 0 && room.queueIndex + 1 < room.queue.length) {
+            const source = rooms.loadQueueItemAt(room, room.queueIndex + 1, {
+              autoPlay: true,
+              requestedBy: client.clientId,
+            });
+            broadcastRoomState(room, { event: 'source_changed', source });
+          } else {
+            rooms.pause(room, { position: room.playback.duration || undefined });
+            broadcastRoomState(room, { event: 'playback_paused' });
+          }
+          break;
+        }
+
+        case 'set_spatial': {
+          if (!rooms.canControl(room, client.clientId)) {
+            return sendJson(ws, { type: 'error', message: 'Only the host can change spatial audio settings.' });
+          }
+          let changed = false;
+          if (typeof msg.orbitMode === 'string' && ORBIT_MODES.has(msg.orbitMode)) {
+            if (room.spatial.orbitMode !== msg.orbitMode) {
+              room.spatial.orbitMode = msg.orbitMode;
+              room.spatial.orbitStartedAt = Date.now();
+              // Turn off Speaker Hop when enabling Orbit so effects don't fight each other
+              if (msg.orbitMode !== 'off' && room.hop.active) {
+                rooms.stopHop(room);
+              }
+              changed = true;
+            }
+          }
+          if (typeof msg.reverbMode === 'string' && REVERB_MODES.has(msg.reverbMode)) {
+            if (room.spatial.reverbMode !== msg.reverbMode) {
+              room.spatial.reverbMode = msg.reverbMode;
+              changed = true;
+            }
+          }
+          if (changed) {
+            broadcastRoomState(room, { event: 'spatial_changed' });
+          }
+          break;
+        }
+
+        case 'set_hop': {
+          if (!rooms.canControl(room, client.clientId)) {
+            return sendJson(ws, { type: 'error', message: 'Only the host can control Speaker Hop.' });
+          }
+          const notifyHop = (r) => broadcastRoomState(r, { event: 'hop_changed' });
+          if (typeof msg.active === 'boolean') {
+            if (msg.active) {
+              // Turn off Orbit so Speaker Hop stays clean and unmistakable
+              if (room.spatial.orbitMode !== 'off') {
+                room.spatial.orbitMode = 'off';
+              }
+              rooms.startHop(room, { intervalMs: msg.intervalMs, onHop: notifyHop });
+            } else {
+              rooms.stopHop(room);
+            }
+            broadcastRoomState(room, { event: 'hop_changed' });
+            break;
+          }
+          if (msg.intervalMs !== undefined && HOP_INTERVALS_MS.has(Number(msg.intervalMs))) {
+            rooms.setHopInterval(room, Number(msg.intervalMs), notifyHop);
+            broadcastRoomState(room, { event: 'hop_changed' });
+          }
+          break;
+        }
+
         case 'update_source_meta': {
-          // Allow ready clients (e.g. YouTube/Spotify title & duration) to fill missing metadata
+          // Allow ready clients (e.g. YouTube title & duration) to fill missing metadata
           if (!room.playback.source) return;
           if (msg.sourceRevision !== room.playback.revision) return;
           let updated = false;
           if (typeof msg.title === 'string' && msg.title.trim()) {
             const clean = msg.title.trim().slice(0, 120);
-            if (
-              room.playback.source.title.startsWith('YouTube (') ||
-              room.playback.source.title.startsWith('Spotify track (')
-            ) {
+            if (room.playback.source.title.startsWith('YouTube (')) {
               room.playback.source.title = clean;
               updated = true;
             }

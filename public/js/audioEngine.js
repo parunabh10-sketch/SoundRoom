@@ -1,3 +1,5 @@
+import { computeDeviceSpatialGain, computeHopGain, computeOrbitOrb } from './utils.js';
+
 /**
  * Web Audio API playback engine for uploaded audio files.
  *
@@ -15,7 +17,9 @@
  *      - bass:        Mono sum (L+R)*0.5 → 24 dB/oct Linkwitz-Riley-style LPF @ 120 Hz
  *                     routed to BOTH L & R speakers of this device
  * 4. Smooth gain crossfading when switching speaker positions live (no pops/clicks).
- * 5. Scheduled calibration beep on the same server clock and speaker routing chain.
+ * 5. Spatial Audio (multi-device synced 8D orbit + air-absorption LPF + procedural
+ *    stereo ConvolverNode room reverb: Dry / Living Room / Concert Hall / Arena).
+ * 6. Scheduled calibration beep on the same server clock and speaker routing chain.
  */
 export class FileAudioEngine {
   constructor({ onStateChange, onAutoplayBlocked, onEnded } = {}) {
@@ -29,6 +33,14 @@ export class FileAudioEngine {
     // Routing graph nodes
     this.inputBus = null;
     this.modeGains = {};
+    this.spatialGain = null;
+    this.airFilter = null;
+    this.dryGain = null;
+    this.wetGain = null;
+    this.convolver = null;
+    this.reverbBuffers = new Map();
+    this.reverbMode = 'dry';
+    this.hopGain = null;
     this.masterGain = null;
     this.limiter = null;
     this.rearStereoGain = null;
@@ -71,6 +83,7 @@ export class FileAudioEngine {
     });
     this._buildRoutingGraph();
     this.applyPosition(this.position, { immediate: true });
+    this.setReverbMode(this.reverbMode);
     return this.ctx;
   }
 
@@ -88,7 +101,27 @@ export class FileAudioEngine {
     const splitter = ctx.createChannelSplitter(2);
     this.inputBus.connect(splitter);
 
-    // Master output chain: mode buses → masterGain → gentle limiter → destination
+    // Spatial bus: mode buses → spatialGain → airFilter → (dry + ConvolverNode reverb) → masterGain → limiter → destination
+    this.spatialGain = ctx.createGain();
+    this.spatialGain.gain.value = 1.0;
+
+    this.airFilter = ctx.createBiquadFilter();
+    this.airFilter.type = 'lowpass';
+    this.airFilter.frequency.value = 20000;
+    this.airFilter.Q.value = 0.5;
+
+    this.dryGain = ctx.createGain();
+    this.dryGain.gain.value = 1.0;
+
+    this.wetGain = ctx.createGain();
+    this.wetGain.gain.value = 0.0;
+
+    this.convolver = ctx.createConvolver();
+    this.convolver.normalize = true;
+
+    this.hopGain = ctx.createGain();
+    this.hopGain.gain.value = 1.0;
+
     this.masterGain = ctx.createGain();
     this.masterGain.gain.value = this.volume;
 
@@ -99,6 +132,13 @@ export class FileAudioEngine {
     this.limiter.attack.value = 0.003;
     this.limiter.release.value = 0.08;
 
+    this.spatialGain.connect(this.airFilter);
+    this.airFilter.connect(this.dryGain);
+    this.airFilter.connect(this.convolver);
+    this.convolver.connect(this.wetGain);
+    this.dryGain.connect(this.hopGain);
+    this.wetGain.connect(this.hopGain);
+    this.hopGain.connect(this.masterGain);
     this.masterGain.connect(this.limiter);
     this.limiter.connect(ctx.destination);
 
@@ -115,7 +155,7 @@ export class FileAudioEngine {
       makeup.connect(merger, 0, 0); // Left speaker
       makeup.connect(merger, 0, 1); // Right speaker
       merger.connect(branchGain);
-      branchGain.connect(this.masterGain);
+      branchGain.connect(this.spatialGain);
 
       this.modeGains[gainName] = branchGain;
       return branchGain;
@@ -128,7 +168,7 @@ export class FileAudioEngine {
     splitter.connect(fullMerger, 0, 0);
     splitter.connect(fullMerger, 1, 1);
     fullMerger.connect(fullGain);
-    fullGain.connect(this.masterGain);
+    fullGain.connect(this.spatialGain);
     this.modeGains.full = fullGain;
 
     // 2. FRONT LEFT — Left channel routed to ALL speakers of this device (dual-mono)
@@ -305,6 +345,101 @@ export class FileAudioEngine {
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.02);
     }
+  }
+
+  /**
+   * Procedurally synthesize a natural stereo room impulse response (no external files).
+   */
+  _getReverbImpulse(mode) {
+    if (this.reverbBuffers.has(mode)) return this.reverbBuffers.get(mode);
+    const ctx = this.ctx;
+    const presets = {
+      room:  { duration: 0.6, decay: 2.8, damp: 0.45, preDelay: 0.008 },
+      hall:  { duration: 1.5, decay: 2.3, damp: 0.35, preDelay: 0.022 },
+      arena: { duration: 2.6, decay: 1.9, damp: 0.25, preDelay: 0.038 },
+    };
+    const cfg = presets[mode];
+    if (!cfg || !ctx) return null;
+
+    const length = Math.floor(ctx.sampleRate * cfg.duration);
+    const preSamples = Math.floor(ctx.sampleRate * cfg.preDelay);
+    const buf = ctx.createBuffer(2, length, ctx.sampleRate);
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buf.getChannelData(ch);
+      let lp = 0;
+      for (let i = preSamples; i < length; i++) {
+        const t = (i - preSamples) / Math.max(1, length - preSamples);
+        const env = Math.pow(1 - t, cfg.decay);
+        const white = Math.random() * 2 - 1;
+        // Gentle one-pole high-frequency air damping
+        lp = lp + (cfg.damp * (1 - t * 0.5) + 0.1) * (white - lp);
+        data[i] = lp * env;
+      }
+      // Early reflection taps for room character
+      const taps = [0.012, 0.021, 0.034, 0.049];
+      taps.forEach((sec, idx) => {
+        const idxSample = preSamples + Math.floor(sec * ctx.sampleRate * (ch === 0 ? 1 : 1.07));
+        if (idxSample < length) {
+          data[idxSample] += (0.45 - idx * 0.08) * (idx % 2 === 0 ? 1 : -1);
+        }
+      });
+    }
+
+    this.reverbBuffers.set(mode, buf);
+    return buf;
+  }
+
+  /**
+   * Apply acoustic room reverb preset: 'dry' | 'room' | 'hall' | 'arena'.
+   */
+  setReverbMode(mode) {
+    const valid = ['dry', 'room', 'hall', 'arena'];
+    const target = valid.includes(mode) ? mode : 'dry';
+    this.reverbMode = target;
+    if (!this.ctx || !this.dryGain || !this.wetGain || !this.convolver) return;
+
+    const now = this.ctx.currentTime;
+    const mixMap = {
+      dry:   { dry: 1.0,  wet: 0.0 },
+      room:  { dry: 0.88, wet: 0.24 },
+      hall:  { dry: 0.78, wet: 0.42 },
+      arena: { dry: 0.68, wet: 0.56 },
+    };
+    const mix = mixMap[target];
+
+    if (target !== 'dry') {
+      const ir = this._getReverbImpulse(target);
+      if (ir && this.convolver.buffer !== ir) {
+        this.convolver.buffer = ir;
+      }
+    }
+    this.dryGain.gain.setTargetAtTime(mix.dry, now, 0.06);
+    this.wetGain.gain.setTargetAtTime(mix.wet, now, 0.06);
+  }
+
+  /**
+   * Smoothly update this device's spatial gain + air-absorption LPF from the
+   * server-clock-synced virtual orbiting sound orb. Keeps ALL speakers active.
+   */
+  updateSpatialOrbit(spatial, serverNowMs) {
+    if (!this.ctx || !this.spatialGain || !this.airFilter) return;
+    const now = this.ctx.currentTime;
+    const orb = computeOrbitOrb(spatial, serverNowMs);
+    const { gain, lpfHz } = computeDeviceSpatialGain(this.position, orb);
+    this.spatialGain.gain.setTargetAtTime(gain, now, 0.08);
+    this.airFilter.frequency.setTargetAtTime(lpfHz, now, 0.08);
+  }
+
+  /**
+   * Smoothly crossfade this device's output for Speaker Hop mode.
+   * Uses equal-power cos/sin curves (default 900 ms) so room loudness stays even.
+   */
+  updateSpeakerHop(hop, myClientId, serverNowMs) {
+    if (!this.ctx || !this.hopGain) return;
+    const target = computeHopGain(hop, myClientId, serverNowMs);
+    const tc = hop?.active ? 0.025 : 0.09; // Fast tracking during hop, silky release when turned off
+    this.hopGain.gain.setTargetAtTime(target, this.ctx.currentTime, tc);
   }
 
   async load(url, revision) {

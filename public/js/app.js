@@ -1,5 +1,6 @@
 import {
   SPEAKER_POSITION_META,
+  computeOrbitOrb,
   defaultDeviceName,
   detectDeviceType,
   escapeHtml,
@@ -9,15 +10,14 @@ import {
   formatTime,
   getOrCreateClientId,
   getSavedPref,
-  isValidSpotifyLink,
   isValidYouTubeLink,
+  parseYouTubeLinkClient,
   savePref,
 } from './utils.js';
 import { PhoneGuard } from './phone.js';
 import { SoundroomSocket } from './ws.js';
 import { FileAudioEngine } from './audioEngine.js';
-import { YouTubeSyncPlayer } from './youtubePlayer.js';
-import { SpotifySyncPlayer } from './spotifyPlayer.js';
+import { YouTubeSyncPlayer, fetchYouTubePlaylistIds } from './youtubePlayer.js';
 import { RoomDiagram } from './roomDiagram.js';
 
 // ---- Persistent Client Identity & Preferences ----
@@ -55,6 +55,7 @@ const $ = (id) => document.getElementById(id);
 
 const els = {
   metaTheme: $('meta-theme-color'),
+  btnTopbarBack: $('btn-topbar-back'),
   btnHomeLogo: $('btn-home-logo'),
   connPill: $('conn-pill'),
   connLabel: $('conn-label'),
@@ -96,7 +97,6 @@ const els = {
   segBtns: Array.from(document.querySelectorAll('[data-src-tab]')),
   panelFile: $('panel-file'),
   panelYoutube: $('panel-youtube'),
-  panelSpotify: $('panel-spotify'),
   uploadDrop: $('upload-drop'),
   audioFileInput: $('audio-file-input'),
   uploadLabel: $('upload-label'),
@@ -106,8 +106,6 @@ const els = {
 
   formYoutube: $('form-youtube'),
   inputYoutubeUrl: $('input-youtube-url'),
-  formSpotify: $('form-spotify'),
-  inputSpotifyUrl: $('input-spotify-url'),
   guestLockNote: $('guest-lock-note'),
 
   nowPlaying: $('now-playing'),
@@ -117,8 +115,6 @@ const els = {
 
   ytWrap: $('yt-wrap'),
   ytMount: $('yt-mount'),
-  spotifyWrap: $('spotify-wrap'),
-  spotifyMount: $('spotify-mount'),
 
   transport: $('transport'),
   waitingBar: $('waiting-bar'),
@@ -127,14 +123,28 @@ const els = {
   timeCurrent: $('time-current'),
   timeDuration: $('time-duration'),
   seekSlider: $('seek-slider'),
+  btnPrevTrack: $('btn-prev-track'),
   btnRestart: $('btn-restart'),
   btnPlayPause: $('btn-play-pause'),
+  btnNextTrack: $('btn-next-track'),
   btnRoomBeep: $('btn-room-beep'),
+
+  queueCard: $('queue-card'),
+  queueSub: $('queue-sub'),
+  btnClearQueue: $('btn-clear-queue'),
+  queueList: $('queue-list'),
 
   embedPosBanner: $('embed-position-banner'),
   positionGrid: $('position-grid'),
   posButtons: Array.from(document.querySelectorAll('#position-grid .pos-btn')),
   monoFallbackNote: $('mono-fallback-note'),
+
+  spatialStatusBadge: $('spatial-status-badge'),
+  btnToggleHop: $('btn-toggle-hop'),
+  hopSub: $('hop-sub'),
+  hopIntervalButtons: Array.from(document.querySelectorAll('#hop-intervals [data-hop-ms]')),
+  orbitButtons: Array.from(document.querySelectorAll('#orbit-grid [data-orbit]')),
+  reverbButtons: Array.from(document.querySelectorAll('#reverb-grid [data-reverb]')),
 
   inputDeviceName: $('input-device-name'),
   btnSaveName: $('btn-save-name'),
@@ -191,6 +201,7 @@ function showView(name) {
   els.viewHome.classList.toggle('active', name === 'home');
   els.viewJoin.classList.toggle('active', name === 'join');
   els.viewRoom.classList.toggle('active', name === 'room');
+  els.btnTopbarBack.hidden = name === 'home';
   if (name === 'join') {
     updateKeypadDisplay();
   }
@@ -346,42 +357,12 @@ const ytPlayer = new YouTubeSyncPlayer(els.ytMount, {
       setAutoplayBlocked(false);
     }
   },
-});
-
-const spotifyPlayer = new SpotifySyncPlayer(els.spotifyMount, {
-  onReady: ({ duration }) => {
-    if (!state.room || state.room.playback?.source?.type !== 'spotify') return;
-    socket.send({
-      type: 'client_ready',
-      sourceRevision: state.room.playback.revision,
-      duration,
-    });
-    if (state.room.playback.isPlaying) {
-      spotifyPlayer.syncToPlayback(state.room.playback, socket.getServerNow());
-    }
-  },
-  onError: (message) => {
-    toast(message, { error: true, duration: 4500 });
-    socket.send({
-      type: 'client_telemetry',
-      status: 'error',
-      errorMessage: message,
-    });
-  },
-  onAutoplayBlocked: () => {
-    setAutoplayBlocked(true);
-  },
-  onMeta: ({ duration }) => {
-    if (!state.room || state.room.playback?.source?.type !== 'spotify') return;
-    socket.send({
-      type: 'update_source_meta',
-      sourceRevision: state.room.playback.revision,
-      duration,
-    });
-  },
-  onPlaybackUpdate: ({ isPaused }) => {
-    if (!isPaused && state.audioBlocked) {
-      setAutoplayBlocked(false);
+  onEnded: ({ revision }) => {
+    if (amIHost() && state.room?.playback?.source?.type === 'youtube') {
+      socket.send({
+        type: 'track_ended',
+        sourceRevision: revision,
+      });
     }
   },
 });
@@ -389,7 +370,7 @@ const spotifyPlayer = new SpotifySyncPlayer(els.spotifyMount, {
 const diagram = new RoomDiagram(els.roomDiagramMount, {
   onSelectPosition: (zone) => {
     if (state.room?.playback?.source && state.room.playback.source.type !== 'file') {
-      toast('YouTube and Spotify play the full mix on every device.');
+      toast('YouTube plays the full mix on every device.');
       return;
     }
     setMyPosition(zone);
@@ -431,7 +412,6 @@ audioEngine.applyPosition(state.myPosition, { immediate: true });
 audioEngine.setManualDelayMs(state.myDelayMs);
 audioEngine.setVolume(state.myVolume / 100);
 ytPlayer.setManualDelayMs(state.myDelayMs);
-spotifyPlayer.setManualDelayMs(state.myDelayMs);
 
 els.inputDeviceName.value = state.myName;
 els.delaySlider.value = String(state.myDelayMs);
@@ -490,6 +470,8 @@ function handleServerMessage(msg) {
         toast(`${msg.deviceName} joined the room.`);
       } else if (msg.event === 'permissions_changed') {
         toast(msg.room.allowGuestControl ? 'Everyone can now control playback.' : 'Playback is now host-only.');
+      } else if (msg.importedCount > 0) {
+        toast(`Imported ${msg.importedCount} song${msg.importedCount === 1 ? '' : 's'} into the queue.`);
       }
       applyRoomState(msg.room, { event: msg.event });
       break;
@@ -565,7 +547,6 @@ async function loadSource(source, revision) {
   if (!source) {
     audioEngine.unload();
     ytPlayer.destroy();
-    spotifyPlayer.destroy();
     renderEmbedVisibility(null);
     return;
   }
@@ -574,12 +555,14 @@ async function loadSource(source, revision) {
 
   if (source.type === 'file') {
     ytPlayer.destroy();
-    spotifyPlayer.destroy();
     try {
       const info = await audioEngine.load(source.url, revision);
       if (state.activeSourceRev !== revision) return;
       state.isNearMonoFile = Boolean(info.isNearMono);
       els.monoFallbackNote.hidden = !(state.isNearMonoFile && state.myPosition === 'rear');
+      if (state.room?.spatial?.reverbMode) {
+        audioEngine.setReverbMode(state.room.spatial.reverbMode);
+      }
       socket.send({
         type: 'client_ready',
         sourceRevision: revision,
@@ -603,7 +586,6 @@ async function loadSource(source, revision) {
 
   if (source.type === 'youtube') {
     audioEngine.unload();
-    spotifyPlayer.destroy();
     try {
       await ytPlayer.load(source.videoId, revision);
     } catch (err) {
@@ -614,28 +596,11 @@ async function loadSource(source, revision) {
         errorMessage: err?.message || 'YouTube load failed',
       });
     }
-    return;
-  }
-
-  if (source.type === 'spotify') {
-    audioEngine.unload();
-    ytPlayer.destroy();
-    try {
-      await spotifyPlayer.load(source.uri, revision);
-    } catch (err) {
-      toast(err?.message || 'Failed to load Spotify player.', { error: true, duration: 4500 });
-      socket.send({
-        type: 'client_telemetry',
-        status: 'error',
-        errorMessage: err?.message || 'Spotify load failed',
-      });
-    }
   }
 }
 
 function renderEmbedVisibility(type) {
   els.ytWrap.hidden = type !== 'youtube';
-  els.spotifyWrap.hidden = type !== 'spotify';
   els.volumeRow.hidden = type !== 'file' && type !== null;
 }
 
@@ -648,8 +613,6 @@ function syncActivePlayer() {
     audioEngine.syncToPlayback(playback, now);
   } else if (type === 'youtube') {
     ytPlayer.syncToPlayback(playback, now);
-  } else if (type === 'spotify') {
-    spotifyPlayer.syncToPlayback(playback, now);
   }
 }
 
@@ -661,7 +624,12 @@ function renderRoomUI(room) {
   const source = playback.source || null;
   const sourceType = source?.type || null;
   const isFileSource = sourceType === 'file';
-  const isEmbedSource = sourceType === 'youtube' || sourceType === 'spotify';
+  const isEmbedSource = sourceType === 'youtube';
+  const spatial = room.spatial || { orbitMode: 'off', reverbMode: 'dry' };
+  const hop = room.hop || { active: false, fromClientId: null, toClientId: null, startedAt: null, crossfadeMs: 900, intervalMs: 7000 };
+
+  // Sync local audio engine reverb preset
+  audioEngine.setReverbMode(isEmbedSource ? 'dry' : spatial.reverbMode);
 
   // Header
   els.roomCodeDisplay.textContent = formatCode(room.code);
@@ -681,15 +649,23 @@ function renderRoomUI(room) {
 
   // Room diagram
   els.diagramSub.textContent = isEmbedSource
-    ? 'YouTube and Spotify play the full mix on all devices.'
-    : 'Tap a speaker zone to place this device.';
+    ? 'YouTube plays the full mix on all devices.'
+    : spatial.orbitMode !== 'off'
+      ? 'Spatial orb is sweeping sound across active speaker zones.'
+      : 'Tap a speaker zone to place this device.';
   diagram.render({
     clients: room.clients,
     myClientId: clientId,
     myPosition: state.myPosition,
     isPlaying: Boolean(playback.isPlaying),
     sourceType,
+    hop,
   });
+  diagram.updateOrb(
+    !isEmbedSource && spatial.orbitMode !== 'off'
+      ? computeOrbitOrb(spatial, socket.getServerNow())
+      : null
+  );
 
   // Ready badge
   if (source && room.readySummary) {
@@ -703,27 +679,24 @@ function renderRoomUI(room) {
   if (!source) {
     els.nowPlaying.hidden = true;
     els.transport.hidden = true;
-    els.sourceSubtitle.textContent = 'Choose a file, YouTube link, or Spotify track.';
+    els.sourceSubtitle.textContent = 'Upload an audio file or paste a YouTube link.';
   } else {
     els.nowPlaying.hidden = false;
     els.transport.hidden = false;
-    els.nowTypeBadge.textContent =
-      sourceType === 'file' ? 'FILE' : sourceType === 'youtube' ? 'YOUTUBE' : 'SPOTIFY';
+    els.nowTypeBadge.textContent = sourceType === 'file' ? 'FILE' : 'YOUTUBE';
     els.nowTitle.textContent = source.title || 'Untitled';
     const parts = [];
     if (sourceType === 'file') {
       parts.push(formatBytes(source.size));
-      parts.push('Web Audio · Surround routing');
-    } else if (sourceType === 'youtube') {
-      parts.push('Official IFrame API · Full mix');
+      parts.push('Web Audio · Surround & Spatial');
     } else {
-      parts.push('Official Spotify Embed · Full mix');
+      parts.push('Official IFrame API · Full mix');
     }
     els.nowDetail.textContent = parts.join(' · ');
     els.sourceSubtitle.textContent =
-      sourceType === 'file' ? 'Synchronized with Web Audio API.'
-        : sourceType === 'youtube' ? 'Synchronized via YouTube IFrame Player API.'
-          : 'Synchronized via Spotify iFrame API.';
+      sourceType === 'file'
+        ? 'Synchronized with Web Audio API.'
+        : 'Synchronized via YouTube IFrame Player API.';
 
     // Waiting for ready bar
     if (playback.waitingForReady && room.readySummary && !room.readySummary.allReady) {
@@ -757,6 +730,89 @@ function renderRoomUI(room) {
   }
   els.monoFallbackNote.hidden = !(isFileSource && state.isNearMonoFile && state.myPosition === 'rear');
 
+  // Spatial audio & Speaker Hop controls (uploaded files only)
+  const hopActive = !isEmbedSource && Boolean(hop.active);
+  const orbitActive = !isEmbedSource && spatial.orbitMode !== 'off';
+  const reverbActive = !isEmbedSource && spatial.reverbMode !== 'dry';
+  els.spatialStatusBadge.textContent = hopActive
+    ? 'SPEAKER HOP'
+    : orbitActive
+      ? `${spatial.orbitMode.toUpperCase()} ORBIT`
+      : reverbActive
+        ? spatial.reverbMode.toUpperCase()
+        : 'Off';
+  els.spatialStatusBadge.classList.toggle('badge-role', hopActive || orbitActive || reverbActive);
+
+  els.btnToggleHop.disabled = isEmbedSource || !allowCtrl;
+  els.btnToggleHop.setAttribute('aria-pressed', String(hopActive));
+  els.btnToggleHop.textContent = hopActive ? 'On · Stop' : 'Off';
+  const hopTarget = hopActive ? room.clients.find((c) => c.clientId === hop.toClientId) : null;
+  if (isEmbedSource) {
+    els.hopSub.textContent = 'Available for uploaded audio files only.';
+  } else if (hopActive && room.clients.length < 2) {
+    els.hopSub.textContent = 'Connect 2+ devices to bounce between speakers!';
+  } else if (hopActive && hopTarget) {
+    els.hopSub.textContent = `Playing on ${hopTarget.name} · jumps every ${Math.round((hop.intervalMs || 7000) / 1000)}s`;
+  } else {
+    els.hopSub.textContent = 'Smoothly bounces music from device to device.';
+  }
+  for (const btn of els.hopIntervalButtons) {
+    const ms = Number(btn.dataset.hopMs);
+    btn.disabled = isEmbedSource || !allowCtrl;
+    const active = ms === (hop.intervalMs || 7000);
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-checked', String(active));
+  }
+  for (const btn of els.orbitButtons) {
+    const active = !isEmbedSource && btn.dataset.orbit === spatial.orbitMode;
+    btn.disabled = isEmbedSource || !allowCtrl;
+    btn.classList.toggle('is-active', active || (isEmbedSource && btn.dataset.orbit === 'off'));
+    btn.setAttribute('aria-checked', String(active));
+  }
+  for (const btn of els.reverbButtons) {
+    const active = !isEmbedSource && btn.dataset.reverb === spatial.reverbMode;
+    btn.disabled = isEmbedSource || !allowCtrl;
+    btn.classList.toggle('is-active', active || (isEmbedSource && btn.dataset.reverb === 'dry'));
+    btn.setAttribute('aria-checked', String(active));
+  }
+
+  // Shared YouTube queue & Prev/Next controls
+  const queue = Array.isArray(room.queue) ? room.queue : [];
+  const qIdx = typeof room.queueIndex === 'number' ? room.queueIndex : -1;
+  const hasQueue = queue.length > 0;
+  els.btnPrevTrack.hidden = !hasQueue;
+  els.btnNextTrack.hidden = !hasQueue;
+  els.btnPrevTrack.disabled = !allowCtrl || qIdx <= 0;
+  els.btnNextTrack.disabled = !allowCtrl || (qIdx >= 0 && qIdx >= queue.length - 1);
+
+  els.queueCard.hidden = !hasQueue;
+  els.btnClearQueue.hidden = !allowCtrl;
+  els.queueSub.textContent = hasQueue
+    ? `${queue.length} ${queue.length === 1 ? 'song' : 'songs'} · Auto-advances across all devices`
+    : 'Auto-advances across all connected devices.';
+
+  els.queueList.innerHTML = queue.map((item, idx) => {
+    const isCurrent = idx === qIdx;
+    return `
+      <li class="queue-item ${isCurrent ? 'is-current' : ''}">
+        <button type="button" class="queue-main" data-q-play="${escapeHtml(item.queueId)}" ${allowCtrl ? '' : 'disabled'}>
+          <span class="queue-idx">${isCurrent ? '▶' : String(idx + 1).padStart(2, '0')}</span>
+          <span class="queue-text">
+            <span class="queue-title">${escapeHtml(item.title)}</span>
+            <span class="queue-meta">Added by ${escapeHtml(item.addedBy || 'Guest')}</span>
+          </span>
+        </button>
+        ${allowCtrl ? `
+          <div class="queue-actions">
+            <button type="button" class="q-btn" data-q-up="${escapeHtml(item.queueId)}" title="Move up" ${idx === 0 ? 'disabled' : ''}>↑</button>
+            <button type="button" class="q-btn" data-q-down="${escapeHtml(item.queueId)}" title="Move down" ${idx === queue.length - 1 ? 'disabled' : ''}>↓</button>
+            <button type="button" class="q-btn q-del" data-q-del="${escapeHtml(item.queueId)}" title="Remove">×</button>
+          </div>
+        ` : ''}
+      </li>
+    `;
+  }).join('');
+
   // Connected device list
   els.deviceList.innerHTML = room.clients.map((c) => {
     const isMe = c.clientId === clientId;
@@ -770,9 +826,11 @@ function renderRoomUI(room) {
     if (Number.isFinite(c.rttMs)) metaBits.push(`${c.rttMs}ms rtt`);
     if (Number.isFinite(c.driftMs)) metaBits.push(`${c.driftMs > 0 ? '+' : ''}${Math.round(c.driftMs)}ms drift`);
     if (c.delayMs) metaBits.push(`${c.delayMs > 0 ? '+' : ''}${c.delayMs}ms delay`);
+    const isHoppingHere = !isEmbedSource && hop.active && c.clientId === hop.toClientId;
     const tags = [
       c.isHost ? '<span class="dev-tag">HOST</span>' : '',
       isMe ? '<span class="dev-tag tag-you">YOU</span>' : '',
+      isHoppingHere ? '<span class="dev-tag tag-hop">HOP</span>' : '',
     ].join('');
     return `
       <li class="device-item ${isMe ? 'is-me' : ''}">
@@ -830,7 +888,6 @@ function setMyDelay(ms) {
   els.delayReadout.textContent = formatMs(clamped, { signed: true });
   audioEngine.setManualDelayMs(clamped);
   ytPlayer.setManualDelayMs(clamped);
-  spotifyPlayer.setManualDelayMs(clamped);
   updateDebugHud();
   if (state.room) {
     socket.send({ type: 'update_device', delayMs: clamped });
@@ -844,7 +901,6 @@ function getCurrentDriftMs() {
   const type = state.room?.playback?.source?.type;
   if (type === 'file') return audioEngine.lastDriftMs;
   if (type === 'youtube') return ytPlayer.lastDriftMs;
-  if (type === 'spotify') return spotifyPlayer.lastDriftMs;
   return null;
 }
 
@@ -938,8 +994,6 @@ setInterval(() => {
     res = audioEngine.correctDrift(playback, now);
   } else if (type === 'youtube') {
     res = ytPlayer.correctDrift(playback, now);
-  } else if (type === 'spotify') {
-    res = spotifyPlayer.correctDrift(playback, now);
   }
   if (res) {
     state.lastDriftAction = res.action;
@@ -947,6 +1001,34 @@ setInterval(() => {
   updateSyncPill();
   updateDebugHud();
 }, 280);
+
+// Smooth spatial orbit & Speaker Hop crossfade loop (~25 fps)
+setInterval(() => {
+  if (state.view !== 'room' || !state.room) return;
+  const sourceType = state.room.playback?.source?.type;
+  const spatial = state.room.spatial;
+  const hop = state.room.hop;
+  const now = socket.getServerNow();
+
+  // Speaker Hop equal-power crossfade (active on uploaded files only)
+  if (sourceType === 'file' && hop?.active) {
+    audioEngine.updateSpeakerHop(hop, clientId, now);
+  } else {
+    audioEngine.updateSpeakerHop({ active: false }, clientId, now);
+  }
+
+  // Orbiting sound orb
+  if (!spatial || sourceType === 'youtube' || spatial.orbitMode === 'off') {
+    audioEngine.updateSpatialOrbit({ orbitMode: 'off' }, now);
+    diagram.updateOrb(null);
+    return;
+  }
+  const orb = computeOrbitOrb(spatial, now);
+  diagram.updateOrb(orb);
+  if (sourceType === 'file') {
+    audioEngine.updateSpatialOrbit(spatial, now);
+  }
+}, 40);
 
 // Smooth UI playhead updater
 setInterval(() => {
@@ -1115,7 +1197,6 @@ function leaveRoom() {
   }
   audioEngine.unload();
   ytPlayer.destroy();
-  spotifyPlayer.destroy();
   phoneGuard.disableWakeLock();
   state.roomCode = null;
   state.room = null;
@@ -1205,6 +1286,14 @@ els.btnToggleTheme.addEventListener('click', () => {
 els.btnToggleDebug.addEventListener('click', () => {
   state.debugVisible = !state.debugVisible;
   applyDebugVisibility();
+});
+
+els.btnTopbarBack.addEventListener('click', () => {
+  if (state.view === 'room') {
+    leaveRoom();
+  } else if (state.view === 'join') {
+    showView('home');
+  }
 });
 
 els.btnHomeLogo.addEventListener('click', () => {
@@ -1305,8 +1394,6 @@ els.btnEnableSound.addEventListener('click', async () => {
       ? Math.max(0, (socket.getServerNow() - playback.scheduledStartAt) / 1000)
       : 0;
     ytPlayer.unlockAndPlay((playback.anchorPosition || 0) + elapsed);
-  } else if (playback.source.type === 'spotify') {
-    spotifyPlayer.unlockAndPlay();
   }
 });
 
@@ -1321,7 +1408,6 @@ for (const btn of els.segBtns) {
     }
     els.panelFile.classList.toggle('active', tab === 'file');
     els.panelYoutube.classList.toggle('active', tab === 'youtube');
-    els.panelSpotify.classList.toggle('active', tab === 'spotify');
   });
 }
 
@@ -1345,33 +1431,105 @@ els.uploadDrop.addEventListener('drop', (e) => {
   if (file) uploadAudioFile(file);
 });
 
-// YouTube link form
+// YouTube video & playlist form (Load now or + Queue)
 els.formYoutube.addEventListener('submit', async (e) => {
   e.preventDefault();
-  const url = els.inputYoutubeUrl.value.trim();
-  if (!isValidYouTubeLink(url)) {
-    toast('Paste a valid YouTube link (youtube.com or youtu.be).', { error: true });
+  const action = e.submitter?.dataset?.ytAction === 'queue' ? 'queue' : 'play';
+  const raw = els.inputYoutubeUrl.value.trim();
+  const parsed = parseYouTubeLinkClient(raw);
+  if (!parsed) {
+    toast('Paste a valid YouTube video or playlist link.', { error: true });
     return;
   }
+
   await audioEngine.unlock();
-  socket.send({ type: 'set_source', sourceType: 'youtube', url });
+  const submitButtons = Array.from(els.formYoutube.querySelectorAll('button[type="submit"]'));
+
+  // Playlist URL: expand using official YouTube IFrame Player API
+  if (parsed.listId && (action === 'queue' || !parsed.videoId || parsed.listId.length >= 12)) {
+    for (const b of submitButtons) b.disabled = true;
+    toast('Importing playlist via YouTube API…');
+    try {
+      let ids = await fetchYouTubePlaylistIds(parsed.listId);
+      // If link had ?v=ID&list=PLAYLIST, put that video first
+      if (parsed.videoId && action === 'play') {
+        const at = ids.indexOf(parsed.videoId);
+        if (at > 0) {
+          ids = [...ids.slice(at), ...ids.slice(0, at)];
+        }
+      }
+      socket.send({
+        type: 'queue_add_batch',
+        videoIds: ids,
+        playNow: action === 'play',
+      });
+      els.inputYoutubeUrl.value = '';
+    } catch (err) {
+      // Fallback: if URL also had a single video ID, load/queue that video cleanly
+      if (parsed.videoId) {
+        toast(
+          `${err?.message || 'Could not expand playlist.'} Added single video instead.`,
+          { duration: 4000 }
+        );
+        socket.send({
+          type: 'queue_add',
+          url: raw,
+          playNow: action === 'play',
+        });
+        els.inputYoutubeUrl.value = '';
+      } else {
+        toast(err?.message || 'Could not load playlist.', { error: true, duration: 4500 });
+      }
+    } finally {
+      for (const b of submitButtons) b.disabled = false;
+    }
+    return;
+  }
+
+  if (action === 'queue') {
+    socket.send({ type: 'queue_add', url: raw, playNow: false });
+  } else {
+    socket.send({ type: 'set_source', sourceType: 'youtube', url: raw });
+  }
   els.inputYoutubeUrl.value = '';
 });
 
-// Spotify link form
-els.formSpotify.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const url = els.inputSpotifyUrl.value.trim();
-  if (!isValidSpotifyLink(url)) {
-    toast('Paste a valid Spotify track link (open.spotify.com/track/…).', { error: true });
-    return;
-  }
+// Transport controls
+els.btnPrevTrack.addEventListener('click', async () => {
   await audioEngine.unlock();
-  socket.send({ type: 'set_source', sourceType: 'spotify', url });
-  els.inputSpotifyUrl.value = '';
+  socket.send({ type: 'queue_prev' });
+});
+els.btnNextTrack.addEventListener('click', async () => {
+  await audioEngine.unlock();
+  socket.send({ type: 'queue_next' });
 });
 
-// Transport controls
+// Queue item actions
+els.queueList.addEventListener('click', async (e) => {
+  const playBtn = e.target.closest('[data-q-play]');
+  if (playBtn && !playBtn.disabled) {
+    await audioEngine.unlock();
+    socket.send({ type: 'queue_play', queueId: playBtn.dataset.qPlay });
+    return;
+  }
+  const upBtn = e.target.closest('[data-q-up]');
+  if (upBtn && !upBtn.disabled) {
+    socket.send({ type: 'queue_move', queueId: upBtn.dataset.qUp, direction: 'up' });
+    return;
+  }
+  const downBtn = e.target.closest('[data-q-down]');
+  if (downBtn && !downBtn.disabled) {
+    socket.send({ type: 'queue_move', queueId: downBtn.dataset.qDown, direction: 'down' });
+    return;
+  }
+  const delBtn = e.target.closest('[data-q-del]');
+  if (delBtn && !delBtn.disabled) {
+    socket.send({ type: 'queue_remove', queueId: delBtn.dataset.qDel });
+  }
+});
+els.btnClearQueue.addEventListener('click', () => {
+  socket.send({ type: 'queue_clear' });
+});
 els.btnPlayPause.addEventListener('click', async () => {
   if (!state.room?.playback?.source) return;
   await audioEngine.unlock();
@@ -1415,6 +1573,42 @@ for (const btn of els.posButtons) {
   btn.addEventListener('click', () => {
     if (btn.disabled) return;
     setMyPosition(btn.dataset.pos);
+  });
+}
+
+// Spatial audio controls (room-wide synced via WebSocket)
+els.btnToggleHop.addEventListener('click', async () => {
+  if (els.btnToggleHop.disabled) return;
+  await audioEngine.unlock();
+  const nextActive = !Boolean(state.room?.hop?.active);
+  socket.send({
+    type: 'set_hop',
+    active: nextActive,
+    intervalMs: state.room?.hop?.intervalMs || 7000,
+  });
+});
+for (const btn of els.hopIntervalButtons) {
+  btn.addEventListener('click', async () => {
+    if (btn.disabled) return;
+    await audioEngine.unlock();
+    socket.send({
+      type: 'set_hop',
+      intervalMs: Number(btn.dataset.hopMs),
+    });
+  });
+}
+for (const btn of els.orbitButtons) {
+  btn.addEventListener('click', async () => {
+    if (btn.disabled) return;
+    await audioEngine.unlock();
+    socket.send({ type: 'set_spatial', orbitMode: btn.dataset.orbit });
+  });
+}
+for (const btn of els.reverbButtons) {
+  btn.addEventListener('click', async () => {
+    if (btn.disabled) return;
+    await audioEngine.unlock();
+    socket.send({ type: 'set_spatial', reverbMode: btn.dataset.reverb });
   });
 }
 

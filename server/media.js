@@ -96,18 +96,20 @@ export function createUploadMiddleware() {
 }
 
 /**
- * Parse a YouTube URL or 11-character video ID into { videoId, canonicalUrl }.
+ * Parse a YouTube video URL, playlist URL, or 11-character video ID.
+ * Returns { videoId: string|null, listId: string|null, canonicalUrl: string } or null.
  * Strictly validates official formats — never fetches or downloads media.
  */
-export function parseYouTubeUrl(input) {
+export function parseYouTubeInput(input) {
   if (typeof input !== 'string') return null;
   const trimmed = input.trim();
   if (!trimmed) return null;
 
-  // Allow bare 11-character video ID
+  // Bare 11-character video ID
   if (/^[A-Za-z0-9_-]{11}$/.test(trimmed)) {
     return {
       videoId: trimmed,
+      listId: null,
       canonicalUrl: `https://www.youtube.com/watch?v=${trimmed}`,
     };
   }
@@ -121,85 +123,78 @@ export function parseYouTubeUrl(input) {
 
   const host = url.hostname.replace(/^www\./, '').replace(/^m\./, '').toLowerCase();
   let videoId = null;
+  let listId = null;
 
   if (host === 'youtu.be') {
     videoId = url.pathname.split('/').filter(Boolean)[0] || null;
+    listId = url.searchParams.get('list');
   } else if (
     host === 'youtube.com' ||
     host === 'music.youtube.com' ||
     host === 'youtube-nocookie.com'
   ) {
+    listId = url.searchParams.get('list');
     if (url.pathname === '/watch') {
       videoId = url.searchParams.get('v');
+    } else if (url.pathname === '/playlist') {
+      videoId = null;
     } else {
       const parts = url.pathname.split('/').filter(Boolean);
       if (parts.length >= 2 && ['embed', 'shorts', 'live', 'v'].includes(parts[0])) {
         videoId = parts[1];
       }
     }
-  }
-
-  if (!videoId || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+  } else {
     return null;
   }
 
+  const validVideo = videoId && /^[A-Za-z0-9_-]{11}$/.test(videoId) ? videoId : null;
+  const validList = listId && /^[A-Za-z0-9_-]{10,64}$/.test(listId) ? listId : null;
+
+  if (!validVideo && !validList) return null;
+
   return {
-    videoId,
-    canonicalUrl: `https://www.youtube.com/watch?v=${videoId}`,
+    videoId: validVideo,
+    listId: validList,
+    canonicalUrl: validVideo
+      ? `https://www.youtube.com/watch?v=${validVideo}`
+      : `https://www.youtube.com/playlist?list=${validList}`,
   };
 }
 
 /**
- * Parse a Spotify track URL or URI into { trackId, uri, canonicalUrl }.
- * Strictly accepts tracks (open.spotify.com/track/... or spotify:track:...).
+ * Parse a YouTube URL or 11-character video ID into { videoId, canonicalUrl }.
+ * Strictly validates official formats — never fetches or downloads media.
  */
-export function parseSpotifyTrackUrl(input) {
-  if (typeof input !== 'string') return null;
-  const trimmed = input.trim();
-  if (!trimmed) return null;
+export function parseYouTubeUrl(input) {
+  const parsed = parseYouTubeInput(input);
+  if (!parsed || !parsed.videoId) return null;
+  return {
+    videoId: parsed.videoId,
+    canonicalUrl: `https://www.youtube.com/watch?v=${parsed.videoId}`,
+  };
+}
 
-  // spotify:track:<id>
-  const uriMatch = /^spotify:track:([A-Za-z0-9]{15,30})$/.exec(trimmed);
-  if (uriMatch) {
-    const trackId = uriMatch[1];
-    return {
-      trackId,
-      uri: `spotify:track:${trackId}`,
-      canonicalUrl: `https://open.spotify.com/track/${trackId}`,
-    };
-  }
-
-  let url;
+/**
+ * Best-effort official YouTube oEmbed metadata lookup for display titles only.
+ * Never downloads audio/video and never fails queue insertion if unreachable.
+ */
+export async function fetchYouTubeOEmbedTitle(videoId) {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3500);
   try {
-    url = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
+    const target = `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}&format=json`;
+    const res = await fetch(target, { signal: controller.signal });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const title = typeof data?.title === 'string' ? data.title.trim().slice(0, 120) : '';
+    return title || null;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
-
-  const host = url.hostname.toLowerCase();
-  if (host !== 'open.spotify.com' && host !== 'play.spotify.com') {
-    return null;
-  }
-
-  // Handle /track/:id, /embed/track/:id, /intl-xx/track/:id
-  const parts = url.pathname.split('/').filter(Boolean);
-  let trackId = null;
-  for (let i = 0; i < parts.length - 1; i++) {
-    if (parts[i] === 'track') {
-      trackId = parts[i + 1];
-      break;
-    }
-  }
-
-  if (!trackId || !/^[A-Za-z0-9]{15,30}$/.test(trackId)) {
-    return null;
-  }
-
-  return {
-    trackId,
-    uri: `spotify:track:${trackId}`,
-    canonicalUrl: `https://open.spotify.com/track/${trackId}`,
-  };
 }
 
 export function inferAudioMime(ext, fallbackMime) {

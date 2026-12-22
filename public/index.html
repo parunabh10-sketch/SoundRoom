@@ -24,7 +24,13 @@
   <div class="app-shell">
     <!-- Top Bar -->
     <header class="topbar">
-      <button type="button" class="brand" id="btn-home-logo" aria-label="Soundroom home">
+      <div class="topbar-left">
+        <button type="button" class="icon-btn back-btn" id="btn-topbar-back" title="Go back" aria-label="Go back" hidden>
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12.5 4.5 7 10l5.5 5.5" />
+          </svg>
+        </button>
+        <button type="button" class="brand" id="btn-home-logo" aria-label="Soundroom home">
         <span class="brand-mark" aria-hidden="true">
           <svg viewBox="0 0 28 28" fill="none">
             <rect x="2" y="2" width="24" height="24" rx="7" stroke="currentColor" stroke-width="2" />
@@ -33,7 +39,8 @@
           </svg>
         </span>
         <span class="brand-name">Soundroom</span>
-      </button>
+        </button>
+      </div>
 
       <div class="topbar-actions">
         <span class="conn-pill" id="conn-pill" data-state="disconnected" title="Connection status">
@@ -64,7 +71,7 @@
           <p class="eyebrow">No accounts · No app install · Local sync</p>
           <h1>Turn phones and laptops into one surround room.</h1>
           <p class="hero-sub">
-            Start a room, share the 6-digit code, and play uploaded audio, YouTube, or Spotify together on the same clock.
+            Start a room, share the 6-digit code, and play uploaded audio or YouTube together on the same clock — with real spatial audio and room reverb.
             Every device keeps <strong>all</strong> of its own speakers active.
           </p>
           <div class="home-actions">
@@ -120,8 +127,8 @@
         </article>
         <article class="feat-card">
           <span class="feat-num">03</span>
-          <h3>Files, YouTube, Spotify</h3>
-          <p>Upload up to 50 MB for Web Audio routing, or link official YouTube and Spotify players. Nothing is ever downloaded from them.</p>
+          <h3>Spatial orbit &amp; acoustics</h3>
+          <p>Sweep audio physically from phone to phone with synced 8D orbit, air absorption, and Living Room, Hall, or Arena reverb.</p>
         </article>
       </section>
     </main>
@@ -223,17 +230,16 @@
             <div class="card-head">
               <div>
                 <h2>Audio source</h2>
-                <p class="card-sub" id="source-subtitle">Choose a file, YouTube link, or Spotify track.</p>
+                <p class="card-sub" id="source-subtitle">Upload an audio file or paste a YouTube link.</p>
               </div>
               <span class="badge badge-soft" id="ready-count-badge" hidden>0/0 ready</span>
             </div>
 
             <!-- Source chooser tabs (editable when allowed to control) -->
             <div class="source-controls" id="source-controls">
-              <div class="segmented" role="tablist" aria-label="Audio source type">
+              <div class="segmented segmented-2" role="tablist" aria-label="Audio source type">
                 <button type="button" class="seg-btn active" role="tab" data-src-tab="file" aria-selected="true">Audio file</button>
                 <button type="button" class="seg-btn" role="tab" data-src-tab="youtube" aria-selected="false">YouTube</button>
-                <button type="button" class="seg-btn" role="tab" data-src-tab="spotify" aria-selected="false">Spotify</button>
               </div>
 
               <!-- File upload panel -->
@@ -245,7 +251,7 @@
                     <path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
                   </svg>
                   <span id="upload-label">Choose or drop an audio file</span>
-                  <small>MP3, WAV, M4A, OGG, FLAC, AAC · Max 50 MB · Full speaker routing</small>
+                  <small>MP3, WAV, M4A, OGG, FLAC, AAC · Max 50 MB · Full surround &amp; spatial audio</small>
                 </label>
                 <div class="upload-progress" id="upload-progress" hidden>
                   <div class="progress-bar"><div class="progress-fill" id="upload-progress-fill"></div></div>
@@ -256,19 +262,13 @@
               <!-- YouTube link panel -->
               <div class="src-panel" id="panel-youtube">
                 <form class="link-form" id="form-youtube">
-                  <input type="url" id="input-youtube-url" placeholder="https://www.youtube.com/watch?v=..." autocomplete="off" spellcheck="false" />
-                  <button type="submit" class="btn btn-primary">Load</button>
+                  <input type="url" id="input-youtube-url" placeholder="Paste YouTube video or playlist link…" autocomplete="off" spellcheck="false" />
+                  <div class="link-form-btns">
+                    <button type="submit" class="btn btn-primary" data-yt-action="play">Load</button>
+                    <button type="submit" class="btn btn-secondary" data-yt-action="queue">+ Queue</button>
+                  </div>
                 </form>
-                <p class="source-note">Uses the official YouTube IFrame Player API. No audio is downloaded or extracted. Plays the full mix on every device.</p>
-              </div>
-
-              <!-- Spotify link panel -->
-              <div class="src-panel" id="panel-spotify">
-                <form class="link-form" id="form-spotify">
-                  <input type="url" id="input-spotify-url" placeholder="https://open.spotify.com/track/..." autocomplete="off" spellcheck="false" />
-                  <button type="submit" class="btn btn-primary">Load</button>
-                </form>
-                <p class="source-note">Uses the official Spotify embed player. Plays the full mix on every device. Listeners not signed into Spotify in this browser hear a 30-second preview, and track seeking is limited by Spotify's embed API.</p>
+                <p class="source-note">Uses the official YouTube IFrame Player API. Paste a single video to play/queue it, or paste a public/unlisted <strong>playlist link</strong> to import all tracks into the shared queue. Plays the full mix on every device.</p>
               </div>
             </div>
 
@@ -287,13 +287,9 @@
               </div>
             </div>
 
-            <!-- Official Embed Mounts -->
+            <!-- Official Embed Mount -->
             <div class="embed-wrap yt-wrap" id="yt-wrap" hidden>
               <div id="yt-mount"></div>
-            </div>
-            <div class="embed-wrap spotify-wrap" id="spotify-wrap" hidden>
-              <div id="spotify-mount"></div>
-              <p class="embed-hint">Note: Spotify embeds play a 30-second preview unless you are logged into Spotify in this browser.</p>
             </div>
 
             <!-- Transport Controls -->
@@ -310,6 +306,7 @@
               </div>
 
               <div class="transport-buttons">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-prev-track" title="Previous song in queue" hidden>Prev</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-restart" title="Restart from 0:00">
                   <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:15px;height:15px">
                     <path d="M5 4v12" />
@@ -318,9 +315,22 @@
                   Start
                 </button>
                 <button type="button" class="btn btn-primary btn-play" id="btn-play-pause">Play</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-next-track" title="Next song in queue" hidden>Next</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-room-beep" title="Play a synchronized calibration beep on all devices">Sync beep</button>
               </div>
             </div>
+          </section>
+
+          <!-- Shared YouTube Queue Card -->
+          <section class="card queue-card" id="queue-card" hidden>
+            <div class="card-head">
+              <div>
+                <h2>Up next queue</h2>
+                <p class="card-sub" id="queue-sub">Auto-advances across all connected devices.</p>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-queue">Clear</button>
+            </div>
+            <ul class="queue-list" id="queue-list"></ul>
           </section>
         </div>
 
@@ -336,7 +346,7 @@
             </div>
 
             <div class="embed-position-banner" id="embed-position-banner" hidden>
-              YouTube and Spotify always play the <strong>full mix</strong> on every device because their official embedded players don't allow audio channel routing or filtering. Upload an audio file to use surround positions.
+              YouTube always plays the <strong>full mix</strong> on every device because its official embedded player doesn't allow audio channel routing or spatial filtering. Upload an audio file to use surround &amp; spatial audio.
             </div>
 
             <div class="position-grid" id="position-grid" role="radiogroup" aria-label="Speaker position">
@@ -363,6 +373,59 @@
             </div>
             <p class="mono-fallback-note" id="mono-fallback-note" hidden>
               This file appears to be mono. Rear mode automatically blends a filtered, delayed mix so this device stays audible.
+            </p>
+          </section>
+
+          <!-- Spatial Audio Card (uploaded files only, synced across room) -->
+          <section class="card spatial-card" id="spatial-card">
+            <div class="card-head">
+              <div>
+                <h2>Spatial audio</h2>
+                <p class="card-sub">Synced 8D room orbit &amp; acoustic reverb for uploaded files.</p>
+              </div>
+              <span class="badge badge-soft" id="spatial-status-badge">Off</span>
+            </div>
+
+            <div class="spatial-group">
+              <div class="hop-row">
+                <div>
+                  <span class="spatial-label" style="margin-bottom:2px">Speaker hop (random jump)</span>
+                  <span class="hop-sub" id="hop-sub">Smoothly bounces music from device to device.</span>
+                </div>
+                <button type="button" class="btn btn-secondary btn-sm hop-toggle-btn" id="btn-toggle-hop" aria-pressed="false">
+                  Off
+                </button>
+              </div>
+              <div class="hop-intervals" id="hop-intervals" role="radiogroup" aria-label="Hop interval">
+                <button type="button" class="chip-btn" data-hop-ms="5000" role="radio" aria-checked="false">5s</button>
+                <button type="button" class="chip-btn is-active" data-hop-ms="7000" role="radio" aria-checked="true">7s</button>
+                <button type="button" class="chip-btn" data-hop-ms="10000" role="radio" aria-checked="false">10s</button>
+                <span class="hop-fade-note">0.9s smooth crossfade</span>
+              </div>
+            </div>
+
+            <div class="spatial-group">
+              <span class="spatial-label">Room orbit (moves sound across devices)</span>
+              <div class="pill-grid" id="orbit-grid" role="radiogroup" aria-label="Spatial orbit mode">
+                <button type="button" class="pill-btn is-active" data-orbit="off" role="radio" aria-checked="true">Off</button>
+                <button type="button" class="pill-btn" data-orbit="slow" role="radio" aria-checked="false">Slow 8D</button>
+                <button type="button" class="pill-btn" data-orbit="fast" role="radio" aria-checked="false">Fast 8D</button>
+                <button type="button" class="pill-btn" data-orbit="pingpong" role="radio" aria-checked="false">Ping-Pong</button>
+              </div>
+            </div>
+
+            <div class="spatial-group">
+              <span class="spatial-label">Room acoustics (stereo reverb)</span>
+              <div class="pill-grid" id="reverb-grid" role="radiogroup" aria-label="Room reverb preset">
+                <button type="button" class="pill-btn is-active" data-reverb="dry" role="radio" aria-checked="true">Dry</button>
+                <button type="button" class="pill-btn" data-reverb="room" role="radio" aria-checked="false">Living room</button>
+                <button type="button" class="pill-btn" data-reverb="hall" role="radio" aria-checked="false">Hall</button>
+                <button type="button" class="pill-btn" data-reverb="arena" role="radio" aria-checked="false">Arena</button>
+              </div>
+            </div>
+
+            <p class="spatial-note" id="spatial-note">
+              Every speaker on every device stays active — orbit gently swells &amp; softens each zone with subtle air absorption so music sweeps physically around the room.
             </p>
           </section>
 
