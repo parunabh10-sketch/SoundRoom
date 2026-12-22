@@ -1,0 +1,10 @@
+{
+  "name": "Soundroom",
+  "short_name": "Soundroom",
+  "description": "Turn phones and laptops into a synchronized surround speaker system.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#111315",
+  "theme_color": "#d94f30",
+  "orientation": "portrait-primary"
+}
