@@ -10,15 +10,14 @@ import {
   formatTime,
   getOrCreateClientId,
   getSavedPref,
-  isValidYouTubeLink,
   parseYouTubeLinkClient,
   savePref,
-} from './utils.js';
-import { PhoneGuard } from './phone.js';
-import { SoundroomSocket } from './ws.js';
-import { FileAudioEngine } from './audioEngine.js';
-import { YouTubeSyncPlayer, fetchYouTubePlaylistIds } from './youtubePlayer.js';
-import { RoomDiagram } from './roomDiagram.js';
+} from './utils.js?v=3';
+import { PhoneGuard } from './phone.js?v=3';
+import { SoundroomSocket } from './ws.js?v=3';
+import { FileAudioEngine } from './audioEngine.js?v=3';
+import { YouTubeSyncPlayer, fetchYouTubePlaylistIds } from './youtubePlayer.js?v=3';
+import { RoomDiagram } from './roomDiagram.js?v=3';
 
 // ---- Persistent Client Identity & Preferences ----
 const clientId = getOrCreateClientId();

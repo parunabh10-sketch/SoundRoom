@@ -1,4 +1,4 @@
-import { escapeHtml, SPEAKER_POSITION_META } from './utils.js';
+import { escapeHtml, SPEAKER_POSITION_META } from './utils.js?v=3';
 
 /**
  * Top-down architectural SVG room diagram showing speaker zones, listener sweet spot,

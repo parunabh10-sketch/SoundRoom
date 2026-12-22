@@ -1,4 +1,4 @@
-import { computeDeviceSpatialGain, computeHopGain, computeOrbitOrb } from './utils.js';
+import { computeDeviceSpatialGain, computeHopGain, computeOrbitOrb } from './utils.js?v=3';
 
 /**
  * Web Audio API playback engine for uploaded audio files.
